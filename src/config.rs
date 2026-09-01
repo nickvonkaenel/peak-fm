@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::core::{SortOption, DEFAULT_THEME};
-use crate::paths::{config_dir, LEGACY_APP_DIR_NAME, PRODUCT_NAME, SETTINGS_FILE_NAME};
+use crate::paths::{config_dir, PRODUCT_NAME, SETTINGS_FILE_NAME};
 
 /// Bumped when the on-disk settings format changes in a way that needs
 /// migration. Files without a `version=` line are treated as legacy (v0) and
@@ -137,17 +137,6 @@ impl Config {
         config_dir().map(|path| path.join(SETTINGS_FILE_NAME))
     }
 
-    fn legacy_config_path() -> Option<PathBuf> {
-        #[cfg(windows)]
-        {
-            dirs::data_local_dir().map(|p| p.join(LEGACY_APP_DIR_NAME).join("settings"))
-        }
-        #[cfg(not(windows))]
-        {
-            dirs::home_dir().map(|p| p.join(".config").join(LEGACY_APP_DIR_NAME).join("settings"))
-        }
-    }
-
     /// Load the config, discarding any parse warnings. Used by the many
     /// read-modify-save call sites that only touch a single field.
     pub fn load() -> Self {
@@ -162,23 +151,11 @@ impl Config {
             return (Self::default(), Vec::new());
         };
 
-        let loaded = match fs::read_to_string(&path) {
-            Ok(contents) => Some((contents, false)),
-            Err(_) => Self::legacy_config_path()
-                .and_then(|legacy| fs::read_to_string(legacy).ok())
-                .map(|contents| (contents, true)),
-        };
-        let Some((contents, from_legacy)) = loaded else {
+        let Ok(contents) = fs::read_to_string(&path) else {
             return (Self::default(), Vec::new());
         };
 
-        let (config, warnings) = Self::parse(&contents);
-        if from_legacy {
-            // Migrate to the new location immediately so the legacy fallback
-            // only ever runs once per machine (and can be removed at 1.0).
-            let _ = config.save_checked();
-        }
-        (config, warnings)
+        Self::parse(&contents)
     }
 
     /// Resolved editor command line: the `editor` setting, else `$VISUAL`,

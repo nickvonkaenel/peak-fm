@@ -301,7 +301,7 @@ Emptying the trash is irreversible.
 
 Fuzzy find is built in, scans at most ten directory levels, hides hidden files
 and directories by default, and respects Git ignore rules. Both find and grep
-also recognize `.pkignore`, the legacy `.fmignore`, and `.ignore`.
+also recognize `.pkignore` and `.ignore`.
 
 `s` and `g` search from the work root; `S` and `G` search only from the current
 directory. Content grep requires `rg`.
@@ -365,10 +365,6 @@ Settings use a `key=value` file:
 - Unix and macOS: `~/.config/peak-fm/settings`
 - Windows: `%LOCALAPPDATA%\peak-fm\settings`
 
-If the new file does not exist, settings from the previous private-build
-location are read as a compatibility fallback. The next settings change is
-written to the new location.
-
 | Setting | Default | Description |
 |---|---:|---|
 | `show_hidden` | `true` | Show hidden entries |
@@ -421,10 +417,6 @@ Other state locations:
 - Kitty is the only supported inline-image protocol.
 - Additional image protocols, keybinding configuration, and less opinionated
   platform integrations are planned.
-- The compatibility fallbacks for the previous private build (the legacy
-  `fm` settings location and `.fmignore` files) are deprecated and will be
-  removed in 1.0. Legacy settings are migrated to the new location
-  automatically on first load.
 
 ## Development
 

@@ -9,9 +9,7 @@ use ignore::{WalkBuilder, WalkState};
 
 use crate::core::search::SearchEntry;
 use crate::core::{Entry, EntryId, EntryKind, SortOption};
-use crate::paths::{
-    IGNORE_FILE_NAME, LEGACY_IGNORE_FILE_NAME, TRASH_INDEX_FILE_NAME, TRASH_LOCK_FILE_NAME,
-};
+use crate::paths::{IGNORE_FILE_NAME, TRASH_INDEX_FILE_NAME, TRASH_LOCK_FILE_NAME};
 
 const MAX_SEARCH_DEPTH: usize = 10;
 
@@ -116,7 +114,6 @@ pub fn spawn_recursive_scan(
             .git_exclude(use_gitignore)
             .max_depth(Some(MAX_SEARCH_DEPTH));
         builder.add_custom_ignore_filename(IGNORE_FILE_NAME);
-        builder.add_custom_ignore_filename(LEGACY_IGNORE_FILE_NAME);
         builder.add_custom_ignore_filename(".ignore");
 
         // Use available CPU cores for parallel I/O

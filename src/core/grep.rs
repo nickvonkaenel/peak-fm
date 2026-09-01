@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
-use crate::paths::{IGNORE_FILE_NAME, LEGACY_IGNORE_FILE_NAME};
+use crate::paths::IGNORE_FILE_NAME;
 
 /// A single grep match result
 #[derive(Debug, Clone)]
@@ -289,8 +289,8 @@ fn run_ripgrep(pattern: &str, root: &PathBuf, show_hidden: bool, tx: mpsc::Sende
         cmd.arg("--hidden");
     }
 
-    // Use Peak File Manager, legacy, and generic ignore files when present.
-    for name in [IGNORE_FILE_NAME, LEGACY_IGNORE_FILE_NAME, ".ignore"] {
+    // Use Peak File Manager and generic ignore files when present.
+    for name in [IGNORE_FILE_NAME, ".ignore"] {
         let ignore_path = root.join(name);
         if ignore_path.exists() {
             // Remove Windows extended-length path prefix for ripgrep compatibility

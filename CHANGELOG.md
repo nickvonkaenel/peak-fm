@@ -29,8 +29,6 @@ Notable changes to Peak File Manager. The format is based on
   cache directory (`~/.cache/peak-fm/audio` on Linux,
   `%LOCALAPPDATA%\peak-fm\audio` on Windows — previously Roaming AppData).
   A cleanly-closed index is moved automatically on first use.
-- Settings found only in the legacy `fm` location are now migrated to the
-  `peak-fm` location immediately on load, not on the next settings change.
 - Every external-program handoff (editor, CSV viewer, Git TUI, shell
   command) now uses the same terminal suspend/restore sequence.
 - The FFmpeg editor scratch file is named per process, so concurrent
@@ -49,14 +47,12 @@ Notable changes to Peak File Manager. The format is based on
 - The exit path restores the cursor style and visibility along with the
   screen.
 
-### Deprecated
-
-- The legacy `fm` settings-location fallback and `.fmignore` ignore files.
-  Both will be removed in 1.0; use the `peak-fm` settings location and
-  `.pkignore` instead.
-
 ### Removed
 
+- **Breaking:** the compatibility fallbacks for the previous private `fm`
+  build. Settings are read only from the `peak-fm` location (copy an old
+  `fm/settings` file there manually if one still exists), and `.fmignore`
+  files are no longer recognized — rename them to `.pkignore`.
 - Dead code: the unused simple audio player, `WaveformData::generate`,
   `FsOperation::description`, unused `ConfirmAction` variants, and several
   never-read struct fields and helper methods.
