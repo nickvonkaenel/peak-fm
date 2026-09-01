@@ -8,8 +8,14 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 ## Build and Development Commands
 
+After completing any code change, finish by running the full verification and
+install sequence — `cargo build`, `cargo test`, `cargo clippy --locked
+--all-targets -- -D warnings -D clippy::all`, then `cargo install --path .` so
+the user's installed `pk`/`peak-fm` binaries pick up the change. A change is
+not done until the install step has run.
+
 ```bash
-# Build and install the binary
+# Build and install the binary (required final step after changes)
 cargo install --path .
 
 # Build for development

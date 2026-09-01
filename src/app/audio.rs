@@ -244,11 +244,12 @@ impl AudioModeState {
         let progress_sender = db_status_sender.clone();
         std::thread::spawn(
             move || match build_database_silent(&root_for_db, progress_sender) {
-                Ok((duration, file_count)) => {
+                Ok((duration, file_count, updated_count)) => {
                     let message = format!(
-                        "COMPLETE:Database rebuilt in {:.2}s ({} files)",
+                        "COMPLETE:Database synced in {:.2}s ({} files, {} updated)",
                         duration.as_secs_f64(),
-                        file_count
+                        file_count,
+                        updated_count
                     );
                     let _ = db_status_sender.send(message);
                 }
@@ -1402,59 +1403,70 @@ fn scan_audio_files(root: &PathBuf, sender: Sender<AudioFile>) {
     });
 }
 
-/// Build database in background without sending to UI
-/// Sends progress updates every 100 files through the status_sender
-/// Uses parallel processing for metadata extraction
+/// Sync the database with the filesystem in the background without sending to UI.
+/// Sends progress updates every 100 files through the status_sender.
+///
+/// Incremental: files whose (size, mtime) match their cached row are reused
+/// without being opened; only new or changed files pay for metadata
+/// extraction, and rows for files that no longer exist are deleted. Returns
+/// (elapsed, total files seen, files extracted).
 fn build_database_silent(
     root: &PathBuf,
     status_sender: Sender<String>,
-) -> Result<(std::time::Duration, usize), String> {
+) -> Result<(std::time::Duration, usize, usize), String> {
     use crate::core::audio::{AudioFileRecord, MinimalMetadata};
     use ignore::WalkBuilder;
+    use std::collections::HashSet;
     use std::fs;
     use std::sync::mpsc::channel;
+    use std::sync::Arc;
     use std::time::Instant;
 
     let start_time = Instant::now();
 
     // Open/create database
-    let db = match get_db_path(root) {
-        Some(db_path) => {
-            if let Some(parent) = db_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            match Database::open(&db_path) {
-                Ok(db) => {
-                    let _ = db.set_pragmas();
-                    let _ = db.rebuild_database();
-                    Some(db)
-                }
-                Err(_) => return Err("Failed to open database".into()),
-            }
-        }
-        None => return Err("No database path".into()),
-    };
+    let db_path = get_db_path(root).ok_or_else(|| "No database path".to_string())?;
+    if let Some(parent) = db_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let db = Database::open(&db_path).map_err(|_| "Failed to open database".to_string())?;
+    let _ = db.set_pragmas();
 
-    if let Some(ref db) = db {
-        let _ = db.begin_transaction();
+    // Validity keys of everything already cached, shared with the walker threads.
+    let existing = Arc::new(db.path_index().unwrap_or_default());
+
+    // An interrupted sync must not read as a complete index on the next load.
+    let _ = db.mark_incomplete();
+    let _ = db.begin_transaction();
+
+    enum SyncMessage {
+        /// File matches its cached row - nothing to write.
+        Unchanged(String),
+        /// New or changed file with freshly extracted metadata.
+        Extracted(AudioFileRecord),
     }
 
     // Use parallel walker for faster file discovery and metadata extraction
-    let (record_sender, record_receiver) = channel::<AudioFileRecord>();
+    let (record_sender, record_receiver) = channel::<SyncMessage>();
 
     // Spawn walker thread that processes files in parallel
     let root_clone = root.clone();
+    let existing_for_walker = Arc::clone(&existing);
     let walker_handle = std::thread::spawn(move || {
+        let num_threads = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(4);
         let walker = WalkBuilder::new(&root_clone)
             .hidden(true)
             .git_ignore(false)
             .git_global(false)
             .git_exclude(false)
-            .threads(8) // Use 8 parallel threads for processing
+            .threads(num_threads)
             .build_parallel();
 
         walker.run(|| {
             let tx = record_sender.clone();
+            let existing = Arc::clone(&existing_for_walker);
             Box::new(move |entry| {
                 use ignore::WalkState;
 
@@ -1481,12 +1493,33 @@ fn build_database_silent(
                     return WalkState::Continue;
                 }
 
+                let path_str = path.to_string_lossy().to_string();
+
+                // One stat replaces open+parse when the validity key matches.
+                let stat = entry.metadata().ok();
+                let size = stat.as_ref().map(|m| m.len() as i64);
+                let mtime_ns = stat
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos() as i64);
+
+                if size.is_some()
+                    && mtime_ns.is_some()
+                    && existing.get(&path_str) == Some(&(size, mtime_ns))
+                {
+                    if tx.send(SyncMessage::Unchanged(path_str)).is_err() {
+                        return WalkState::Quit;
+                    }
+                    return WalkState::Continue;
+                }
+
                 // Extract metadata (WITH our WAV fast path optimization!)
                 let metadata = MinimalMetadata::from_file(path).ok();
                 let description = metadata.as_ref().and_then(|m| m.bwf_description.clone());
 
                 let record = AudioFileRecord {
-                    file_path: path.to_string_lossy().to_string(),
+                    file_path: path_str,
                     file_name: filename,
                     description,
                     sample_rate: metadata
@@ -1494,10 +1527,12 @@ fn build_database_silent(
                         .and_then(|m| m.sample_rate)
                         .map(|s| s as i32),
                     channels: metadata.as_ref().and_then(|m| m.channels).map(|c| c as i32),
+                    size,
+                    mtime_ns,
                 };
 
                 // Send to database inserter
-                if tx.send(record).is_err() {
+                if tx.send(SyncMessage::Extracted(record)).is_err() {
                     return WalkState::Quit;
                 }
 
@@ -1506,41 +1541,57 @@ fn build_database_silent(
         });
     });
 
-    // Collect and batch insert records
-    let mut file_count = 0;
+    // Collect and batch upsert records; track seen paths for stale-row removal
+    let mut file_count = 0usize;
+    let mut updated_count = 0usize;
+    let mut seen: HashSet<String> = HashSet::with_capacity(existing.len());
     let mut batch: Vec<AudioFileRecord> = Vec::with_capacity(500);
 
-    while let Ok(record) = record_receiver.recv() {
-        batch.push(record);
+    while let Ok(message) = record_receiver.recv() {
         file_count += 1;
+        match message {
+            SyncMessage::Unchanged(path) => {
+                seen.insert(path);
+            }
+            SyncMessage::Extracted(record) => {
+                updated_count += 1;
+                seen.insert(record.file_path.clone());
+                batch.push(record);
+            }
+        }
 
         // Send progress update every 100 files
-        if file_count % 100 == 0 {
+        if file_count.is_multiple_of(100) {
             let _ = status_sender.send(format!("PROGRESS:{}", file_count));
         }
 
         // Insert and commit every 500 files
         if batch.len() >= 500 {
-            if let Some(ref db) = db {
-                let _ = db.insert_files_batch(&batch);
-                batch.clear();
-                let _ = db.commit_transaction();
-                let _ = db.begin_transaction();
-            }
+            let _ = db.upsert_files_batch(&batch);
+            batch.clear();
+            let _ = db.commit_transaction();
+            let _ = db.begin_transaction();
         }
     }
 
     // Wait for walker to finish
     let _ = walker_handle.join();
 
-    // Insert remaining files and final commit
-    if let Some(ref db) = db {
-        if !batch.is_empty() {
-            let _ = db.insert_files_batch(&batch);
-        }
-        let _ = db.commit_transaction();
-        let _ = db.mark_complete();
+    // Insert remaining files
+    if !batch.is_empty() {
+        let _ = db.upsert_files_batch(&batch);
     }
 
-    Ok((start_time.elapsed(), file_count))
+    // Drop rows for files that disappeared since the last sync
+    let stale: Vec<String> = existing
+        .keys()
+        .filter(|path| !seen.contains(*path))
+        .cloned()
+        .collect();
+    let _ = db.delete_paths(&stale);
+
+    let _ = db.commit_transaction();
+    let _ = db.mark_complete();
+
+    Ok((start_time.elapsed(), file_count, updated_count))
 }

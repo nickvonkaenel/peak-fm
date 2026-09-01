@@ -1,9 +1,19 @@
 use rusqlite::{params, Connection};
+use std::collections::HashMap;
 use std::path::Path;
+
+/// Bumped whenever the schema changes shape. Databases with an older version
+/// are dropped and rebuilt from scratch - they are pure caches, so losing them
+/// only costs a rescan.
+const SCHEMA_VERSION: i32 = 1;
 
 pub struct Database {
     conn: Connection,
 }
+
+/// (size, mtime_ns) pair used to decide whether a cached row is still valid
+/// for the file on disk.
+pub type FileValidityKey = (Option<i64>, Option<i64>);
 
 #[derive(Debug)]
 pub struct AudioFileRecord {
@@ -12,6 +22,10 @@ pub struct AudioFileRecord {
     pub description: Option<String>,
     pub sample_rate: Option<i32>,
     pub channels: Option<i32>,
+    /// File size at extraction time; paired with mtime_ns to detect changes.
+    pub size: Option<i64>,
+    /// File modification time (nanoseconds since epoch) at extraction time.
+    pub mtime_ns: Option<i64>,
 }
 
 impl Database {
@@ -24,6 +38,22 @@ impl Database {
     }
 
     fn init_schema(&self) -> Result<(), String> {
+        let version: i32 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|e| format!("Failed to read schema version: {}", e))?;
+
+        if version < SCHEMA_VERSION {
+            self.conn
+                .execute_batch(
+                    r#"
+                DROP TABLE IF EXISTS audio_files;
+                DROP TABLE IF EXISTS db_metadata;
+                "#,
+                )
+                .map_err(|e| format!("Failed to drop outdated schema: {}", e))?;
+        }
+
         self.conn
             .execute_batch(
                 r#"
@@ -33,7 +63,9 @@ impl Database {
                 file_name TEXT NOT NULL,
                 description TEXT,
                 sample_rate INTEGER,
-                channels INTEGER
+                channels INTEGER,
+                size INTEGER,
+                mtime_ns INTEGER
             );
 
             CREATE INDEX IF NOT EXISTS idx_file_path ON audio_files(file_path);
@@ -45,6 +77,10 @@ impl Database {
             "#,
             )
             .map_err(|e| format!("Failed to initialize database schema: {}", e))?;
+
+        self.conn
+            .execute_batch(&format!("PRAGMA user_version = {}", SCHEMA_VERSION))
+            .map_err(|e| format!("Failed to set schema version: {}", e))?;
 
         Ok(())
     }
@@ -64,71 +100,84 @@ impl Database {
         Ok(())
     }
 
-    pub fn rebuild_database(&self) -> Result<(), String> {
-        self.conn
-            .execute_batch(
-                r#"
-            DROP TABLE IF EXISTS audio_files;
-            DROP TABLE IF EXISTS db_metadata;
-            "#,
-            )
-            .map_err(|e| format!("Failed to drop tables: {}", e))?;
-        self.init_schema()?;
-        Ok(())
-    }
-
-    /// Insert multiple files in a single batch operation
-    pub fn insert_files_batch(&self, files: &[AudioFileRecord]) -> Result<(), String> {
+    /// Insert or update multiple files. Callers should wrap large batches in a
+    /// transaction; a cached prepared statement executed per row is as fast as
+    /// multi-row VALUES inside a transaction and has no parameter-count limit.
+    pub fn upsert_files_batch(&self, files: &[AudioFileRecord]) -> Result<(), String> {
         if files.is_empty() {
             return Ok(());
         }
 
-        // Build a single INSERT with multiple VALUES
-        // SQLite has a limit on the number of parameters (usually 999)
-        // With 5 params per file, we can do ~199 files per query
-        const MAX_PARAMS: usize = 999;
-        const PARAMS_PER_FILE: usize = 5;
-        const MAX_FILES_PER_BATCH: usize = MAX_PARAMS / PARAMS_PER_FILE;
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO audio_files
+                 (file_path, file_name, description, sample_rate, channels, size, mtime_ns)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .map_err(|e| e.to_string())?;
 
-        for chunk in files.chunks(MAX_FILES_PER_BATCH) {
-            let placeholders: Vec<String> = (0..chunk.len())
-                .map(|i| {
-                    let base = i * PARAMS_PER_FILE + 1;
-                    format!(
-                        "(?{}, ?{}, ?{}, ?{}, ?{})",
-                        base,
-                        base + 1,
-                        base + 2,
-                        base + 3,
-                        base + 4
-                    )
-                })
-                .collect();
-
-            let sql = format!(
-                "INSERT INTO audio_files (file_path, file_name, description, sample_rate, channels) VALUES {}",
-                placeholders.join(", ")
-            );
-
-            let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
-
-            // Flatten all parameters
-            let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-            for file in chunk {
-                params_vec.push(Box::new(file.file_path.clone()));
-                params_vec.push(Box::new(file.file_name.clone()));
-                params_vec.push(Box::new(file.description.clone()));
-                params_vec.push(Box::new(file.sample_rate));
-                params_vec.push(Box::new(file.channels));
-            }
-
-            let params_refs: Vec<&dyn rusqlite::ToSql> =
-                params_vec.iter().map(|p| p.as_ref()).collect();
-
-            stmt.execute(params_refs.as_slice())
-                .map_err(|e| e.to_string())?;
+        for file in files {
+            stmt.execute(params![
+                file.file_path,
+                file.file_name,
+                file.description,
+                file.sample_rate,
+                file.channels,
+                file.size,
+                file.mtime_ns,
+            ])
+            .map_err(|e| e.to_string())?;
         }
 
+        Ok(())
+    }
+
+    /// Load the (size, mtime) validity key for every cached path. Used to
+    /// decide which files can skip metadata extraction during a sync.
+    pub fn path_index(&self) -> Result<HashMap<String, FileValidityKey>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_path, size, mtime_ns FROM audio_files")
+            .map_err(|e| e.to_string())?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, (row.get(1)?, row.get(2)?)))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut index = HashMap::new();
+        for row in rows {
+            let (path, key) = row.map_err(|e| e.to_string())?;
+            index.insert(path, key);
+        }
+        Ok(index)
+    }
+
+    /// Remove cached rows for files that no longer exist on disk.
+    pub fn delete_paths(&self, paths: &[String]) -> Result<(), String> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+
+        let mut stmt = self
+            .conn
+            .prepare_cached("DELETE FROM audio_files WHERE file_path = ?1")
+            .map_err(|e| e.to_string())?;
+
+        for path in paths {
+            stmt.execute(params![path]).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Clear the completion marker so an interrupted sync is not mistaken for
+    /// a complete index on the next load.
+    pub fn mark_incomplete(&self) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM db_metadata WHERE key = 'complete'", [])
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -185,7 +234,7 @@ impl Database {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT file_path, file_name, description, sample_rate, channels
+                "SELECT file_path, file_name, description, sample_rate, channels, size, mtime_ns
              FROM audio_files",
             )
             .map_err(|e| e.to_string())?;
@@ -198,6 +247,8 @@ impl Database {
                     description: row.get(2)?,
                     sample_rate: row.get(3)?,
                     channels: row.get(4)?,
+                    size: row.get(5)?,
+                    mtime_ns: row.get(6)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -230,7 +281,7 @@ impl Database {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT file_path, file_name, description, sample_rate, channels
+                "SELECT file_path, file_name, description, sample_rate, channels, size, mtime_ns
              FROM audio_files
              ORDER BY file_path
              LIMIT ?1 OFFSET ?2",
@@ -245,6 +296,8 @@ impl Database {
                     description: row.get(2)?,
                     sample_rate: row.get(3)?,
                     channels: row.get(4)?,
+                    size: row.get(5)?,
+                    mtime_ns: row.get(6)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -263,46 +316,107 @@ impl Database {
 mod tests {
     use super::*;
 
+    fn record(path: &str, description: Option<&str>, size: i64, mtime_ns: i64) -> AudioFileRecord {
+        AudioFileRecord {
+            file_path: path.to_string(),
+            file_name: path.to_string(),
+            description: description.map(str::to_string),
+            sample_rate: Some(48_000),
+            channels: Some(2),
+            size: Some(size),
+            mtime_ns: Some(mtime_ns),
+        }
+    }
+
     #[test]
-    fn batch_insert_round_trips_records_without_exposing_database_ids() {
+    fn batch_upsert_round_trips_records_without_exposing_database_ids() {
         let temp_dir = tempfile::tempdir().expect("create temp directory");
         let db = Database::open(temp_dir.path().join("audio.db")).expect("open database");
         let records = vec![
-            AudioFileRecord {
-                file_path: "b.wav".to_string(),
-                file_name: "b.wav".to_string(),
-                description: Some("second".to_string()),
-                sample_rate: Some(48_000),
-                channels: Some(2),
-            },
-            AudioFileRecord {
-                file_path: "a.wav".to_string(),
-                file_name: "a.wav".to_string(),
-                description: None,
-                sample_rate: Some(44_100),
-                channels: Some(1),
-            },
+            record("b.wav", Some("second"), 100, 1),
+            record("a.wav", None, 200, 2),
         ];
 
-        db.insert_files_batch(&records).expect("insert records");
+        db.upsert_files_batch(&records).expect("insert records");
 
         let loaded = db.get_files_batch(10, 0).expect("load records");
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].file_path, "a.wav");
-        assert_eq!(loaded[0].sample_rate, Some(44_100));
+        assert_eq!(loaded[0].sample_rate, Some(48_000));
+        assert_eq!(loaded[0].size, Some(200));
         assert_eq!(loaded[1].file_path, "b.wav");
         assert_eq!(loaded[1].description.as_deref(), Some("second"));
     }
 
     #[test]
-    fn rebuilding_database_clears_completion_marker() {
+    fn upsert_replaces_existing_rows_instead_of_duplicating() {
+        let temp_dir = tempfile::tempdir().expect("create temp directory");
+        let db = Database::open(temp_dir.path().join("audio.db")).expect("open database");
+
+        db.upsert_files_batch(&[record("a.wav", None, 100, 1)])
+            .expect("insert record");
+        db.upsert_files_batch(&[record("a.wav", Some("updated"), 150, 2)])
+            .expect("update record");
+
+        let loaded = db.get_files_batch(10, 0).expect("load records");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].description.as_deref(), Some("updated"));
+        assert_eq!(loaded[0].size, Some(150));
+        assert_eq!(loaded[0].mtime_ns, Some(2));
+    }
+
+    #[test]
+    fn path_index_and_delete_support_incremental_sync() {
+        let temp_dir = tempfile::tempdir().expect("create temp directory");
+        let db = Database::open(temp_dir.path().join("audio.db")).expect("open database");
+
+        db.upsert_files_batch(&[
+            record("keep.wav", None, 100, 1),
+            record("stale.wav", None, 200, 2),
+        ])
+        .expect("insert records");
+
+        let index = db.path_index().expect("load path index");
+        assert_eq!(index.len(), 2);
+        assert_eq!(index.get("keep.wav"), Some(&(Some(100), Some(1))));
+
+        db.delete_paths(&["stale.wav".to_string()])
+            .expect("delete stale path");
+        let index = db.path_index().expect("reload path index");
+        assert_eq!(index.len(), 1);
+        assert!(index.contains_key("keep.wav"));
+    }
+
+    #[test]
+    fn mark_incomplete_clears_completion_marker() {
         let temp_dir = tempfile::tempdir().expect("create temp directory");
         let db = Database::open(temp_dir.path().join("audio.db")).expect("open database");
 
         db.mark_complete().expect("mark database complete");
         assert!(db.is_complete().expect("read completion marker"));
 
-        db.rebuild_database().expect("rebuild database");
+        db.mark_incomplete().expect("mark database incomplete");
+        assert!(!db.is_complete().expect("read completion marker"));
+    }
+
+    #[test]
+    fn outdated_schema_version_drops_and_recreates_tables() {
+        let temp_dir = tempfile::tempdir().expect("create temp directory");
+        let db_path = temp_dir.path().join("audio.db");
+
+        {
+            let db = Database::open(&db_path).expect("open database");
+            db.upsert_files_batch(&[record("a.wav", None, 100, 1)])
+                .expect("insert record");
+            db.mark_complete().expect("mark complete");
+            // Simulate an older schema so the next open must migrate.
+            db.conn
+                .execute_batch("PRAGMA user_version = 0")
+                .expect("reset schema version");
+        }
+
+        let db = Database::open(&db_path).expect("reopen database");
+        assert!(db.get_all_files().expect("load files").is_empty());
         assert!(!db.is_complete().expect("read completion marker"));
     }
 }

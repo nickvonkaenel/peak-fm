@@ -1,7 +1,7 @@
 use lofty::file::AudioFile as LoftyAudioFile;
 use lofty::probe::Probe;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read};
 use std::path::Path;
 use std::time::Duration;
 
@@ -135,7 +135,10 @@ impl Metadata {
     }
 
     fn parse_bwf_description(path: &Path) -> Result<Option<String>, String> {
-        let mut file = File::open(path).map_err(|e| e.to_string())?;
+        // Buffered reads turn the many small header reads/skips into a few
+        // large syscalls; seek_relative keeps the buffer for short skips.
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let mut file = BufReader::with_capacity(64 * 1024, file);
         let mut buf = [0u8; 12];
 
         // Read RIFF header
@@ -179,12 +182,12 @@ impl Metadata {
             }
 
             // Skip to next chunk
-            file.seek(SeekFrom::Current(chunk_size as i64))
+            file.seek_relative(chunk_size as i64)
                 .map_err(|e| e.to_string())?;
 
             // WAV chunks are padded to even boundaries
             if chunk_size % 2 != 0 {
-                file.seek(SeekFrom::Current(1)).map_err(|e| e.to_string())?;
+                file.seek_relative(1).map_err(|e| e.to_string())?;
             }
         }
 
@@ -274,7 +277,10 @@ impl MinimalMetadata {
     }
 
     fn from_wav_fast(path: &Path) -> Result<Self, String> {
-        let mut file = File::open(path).map_err(|e| e.to_string())?;
+        // Buffered reads turn the many small header reads/skips into a few
+        // large syscalls; seek_relative keeps the buffer for short skips.
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let mut file = BufReader::with_capacity(64 * 1024, file);
         let mut header = [0u8; 12];
         file.read_exact(&mut header).map_err(|e| e.to_string())?;
 
@@ -321,7 +327,7 @@ impl MinimalMetadata {
 
                     // Skip remaining fmt data if any
                     if chunk_size > 16 {
-                        file.seek(SeekFrom::Current((chunk_size - 16) as i64))
+                        file.seek_relative((chunk_size - 16) as i64)
                             .map_err(|e| e.to_string())?;
                     }
                 }
@@ -343,20 +349,20 @@ impl MinimalMetadata {
 
                     // Skip rest of bext chunk (we only need description)
                     if chunk_size > 256 {
-                        file.seek(SeekFrom::Current((chunk_size - 256) as i64))
+                        file.seek_relative((chunk_size - 256) as i64)
                             .map_err(|e| e.to_string())?;
                     }
                 }
                 _ => {
                     // Skip unknown chunks
-                    file.seek(SeekFrom::Current(chunk_size as i64))
+                    file.seek_relative(chunk_size as i64)
                         .map_err(|e| e.to_string())?;
                 }
             }
 
             // Handle padding byte for odd-sized chunks
             if chunk_size % 2 != 0 {
-                file.seek(SeekFrom::Current(1)).map_err(|e| e.to_string())?;
+                file.seek_relative(1).map_err(|e| e.to_string())?;
             }
 
             // Early exit if we found both fmt and bext (or just fmt if no bext exists)

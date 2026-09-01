@@ -1,15 +1,14 @@
-use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use ignore::{WalkBuilder, WalkState};
 
 use crate::core::search::SearchEntry;
-use crate::core::{Entry, EntryId, EntryKind};
+use crate::core::{Entry, EntryId, EntryKind, SortOption};
 use crate::paths::{
     IGNORE_FILE_NAME, LEGACY_IGNORE_FILE_NAME, TRASH_INDEX_FILE_NAME, TRASH_LOCK_FILE_NAME,
 };
@@ -75,73 +74,42 @@ pub fn read_dir_filtered(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry
         });
     }
 
-    // Sort: directories first, then by name
-    entries.sort_by(|a, b| match (a.is_dir(), b.is_dir()) {
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-    });
+    // Sort: directories first, then case-insensitively by name. SortOption
+    // lowercases each name once up front instead of allocating two fresh
+    // lowercase Strings on every comparison.
+    SortOption::Name.sort_entries(&mut entries);
 
     Ok(entries)
 }
 
 const INITIAL_SCAN_LIMIT: usize = 2_048;
 
-/// Scan a directory, returning initial results synchronously and a receiver for background results.
-/// The first 2k files are scanned on the main thread for fast startup.
-/// Background scanning uses parallel walking for faster I/O on multi-core systems.
+/// How long the caller is willing to block collecting the initial batch.
+/// On a fast disk the entry limit is reached in a few milliseconds; on a slow
+/// (e.g. network) filesystem this caps startup latency instead of blocking
+/// until INITIAL_SCAN_LIMIT entries have been found.
+const INITIAL_SCAN_BUDGET: Duration = Duration::from_millis(100);
+
+/// Scan a directory recursively, returning an initial batch synchronously and
+/// a receiver for the remaining results.
+///
+/// A single parallel walk (one walker per CPU core) starts immediately on a
+/// background thread; the calling thread drains the first entries from its
+/// channel so the UI can render instantly, then hands back the receiver for
+/// incremental draining. The bounded channel provides backpressure: the
+/// walkers block rather than buffering unboundedly if the receiver falls
+/// behind.
 pub fn spawn_recursive_scan(
     root: PathBuf,
     show_hidden: bool,
     recurse_hidden_dirs: bool,
     use_gitignore: bool,
 ) -> (Vec<SearchEntry>, Option<Receiver<SearchEntry>>) {
-    let mut builder = WalkBuilder::new(&root);
-    builder
-        .hidden(!show_hidden)
-        .git_ignore(use_gitignore)
-        .git_global(use_gitignore)
-        .git_exclude(use_gitignore)
-        .max_depth(Some(MAX_SEARCH_DEPTH));
-
-    builder.add_custom_ignore_filename(IGNORE_FILE_NAME);
-    builder.add_custom_ignore_filename(LEGACY_IGNORE_FILE_NAME);
-    builder.add_custom_ignore_filename(".ignore");
-
-    let mut walker = builder.build();
-    let mut initial_entries = Vec::with_capacity(INITIAL_SCAN_LIMIT);
-
-    // Scan first 1k files synchronously for fast startup
-    while initial_entries.len() < INITIAL_SCAN_LIMIT {
-        let result = match walker.next() {
-            Some(r) => r,
-            None => {
-                // Finished scanning - no background thread needed
-                return (initial_entries, None);
-            }
-        };
-
-        if let Some(entry) = process_walk_entry(result, &root, show_hidden, recurse_hidden_dirs) {
-            initial_entries.push(entry);
-        }
-    }
-
-    // Check if there might be more files
-    let has_more = walker.next().is_some();
-    if !has_more {
-        return (initial_entries, None);
-    }
-
-    // Collect paths of initial entries for deduplication in parallel walker
-    let initial_paths: HashSet<PathBuf> = initial_entries.iter().map(|e| e.path.clone()).collect();
-
-    // More files to scan - spawn parallel background walker
-    // Use bounded channel for backpressure - scanner blocks if receiver falls behind
     let (tx, rx) = mpsc::sync_channel(20_000);
 
+    let walker_root = root;
     thread::spawn(move || {
-        // Build fresh parallel walker for background scanning
-        let mut builder = WalkBuilder::new(&root);
+        let mut builder = WalkBuilder::new(&walker_root);
         builder
             .hidden(!show_hidden)
             .git_ignore(use_gitignore)
@@ -158,76 +126,35 @@ pub fn spawn_recursive_scan(
             .unwrap_or(4);
         builder.threads(num_threads);
 
-        let parallel_walker = builder.build_parallel();
-
-        // Wrap shared state in Arc for parallel access
-        let tx = Arc::new(tx);
-        let initial_paths = Arc::new(initial_paths);
-        let root = Arc::new(root);
-
-        parallel_walker.run(|| {
-            let tx = Arc::clone(&tx);
-            let initial_paths = Arc::clone(&initial_paths);
-            let root = Arc::clone(&root);
+        builder.build_parallel().run(|| {
+            let tx = tx.clone();
+            let root = walker_root.clone();
 
             Box::new(move |result| {
-                let entry = match result {
-                    Ok(e) => e,
-                    Err(_) => return WalkState::Continue,
-                };
-
-                let path = entry.path().to_path_buf();
-
-                // Skip root directory
-                if path == *root {
-                    return WalkState::Continue;
-                }
-
-                // Skip entries already in initial results
-                if initial_paths.contains(&path) {
-                    return WalkState::Continue;
-                }
-
-                // Process entry - use cached file_type from DirEntry to avoid extra syscall
-                let name = match path.file_name() {
-                    Some(n) => n.to_string_lossy().into_owned(),
-                    None => return WalkState::Continue,
-                };
-                if is_internal_bookkeeping_name(&name) {
-                    return WalkState::Continue;
-                }
-                let is_hidden = name.starts_with('.');
-                let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-
-                // Additional hidden directory filtering for recursion
-                if is_dir && is_hidden && !recurse_hidden_dirs {
-                    let is_in_root = path.parent() == Some(root.as_ref());
-                    if !is_in_root {
-                        return WalkState::Continue;
+                if let Some(entry) = process_walk_entry(result, &root, recurse_hidden_dirs) {
+                    if tx.send(entry).is_err() {
+                        // Receiver dropped - stop all walker threads
+                        return WalkState::Quit;
                     }
                 }
-
-                let display = path
-                    .strip_prefix(root.as_ref())
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .into_owned();
-
-                let search_entry = SearchEntry {
-                    path,
-                    display,
-                    is_dir,
-                    score: None,
-                };
-
-                if tx.send(search_entry).is_err() {
-                    return WalkState::Quit;
-                }
-
                 WalkState::Continue
             })
         });
+        // The walker's channel senders drop here, disconnecting the receiver
+        // to signal that the scan is complete.
     });
+
+    // Drain the initial batch synchronously so callers can render immediately.
+    let mut initial_entries = Vec::with_capacity(INITIAL_SCAN_LIMIT);
+    let deadline = Instant::now() + INITIAL_SCAN_BUDGET;
+    while initial_entries.len() < INITIAL_SCAN_LIMIT {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(entry) => initial_entries.push(entry),
+            Err(RecvTimeoutError::Timeout) => return (initial_entries, Some(rx)),
+            Err(RecvTimeoutError::Disconnected) => return (initial_entries, None),
+        }
+    }
 
     (initial_entries, Some(rx))
 }
@@ -235,7 +162,6 @@ pub fn spawn_recursive_scan(
 fn process_walk_entry(
     result: Result<ignore::DirEntry, ignore::Error>,
     root: &Path,
-    _show_hidden: bool,
     recurse_hidden_dirs: bool,
 ) -> Option<SearchEntry> {
     let entry = result.ok()?;
@@ -291,5 +217,32 @@ mod tests {
         let entries = read_dir_filtered(dir.path(), true).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "visible.txt");
+    }
+
+    #[test]
+    fn recursive_scan_streams_all_entries() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("a.txt"), "a").unwrap();
+        fs::write(dir.path().join("sub").join("b.txt"), "b").unwrap();
+
+        let (initial, receiver) =
+            spawn_recursive_scan(dir.path().to_path_buf(), false, false, false);
+
+        // Depending on timing the entries arrive in the initial batch or
+        // through the receiver; together they must cover the whole tree.
+        let mut entries = initial;
+        if let Some(rx) = receiver {
+            while let Ok(entry) = rx.recv() {
+                entries.push(entry);
+            }
+        }
+
+        let mut displays: Vec<String> = entries
+            .iter()
+            .map(|e| e.display.replace('\\', "/"))
+            .collect();
+        displays.sort();
+        assert_eq!(displays, vec!["a.txt", "sub", "sub/b.txt"]);
     }
 }
