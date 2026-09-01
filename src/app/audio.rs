@@ -11,16 +11,36 @@ use crate::paths::APP_DIR_NAME;
 
 /// Get the database path for a specific scan root
 /// Uses blake3 hash of the canonical path to create unique DB per directory
+///
+/// The index is a regenerable cache, so it lives in the platform cache
+/// directory (`%LOCALAPPDATA%` on Windows, `~/.cache` on Linux). It used to
+/// live under `dirs::config_dir()`, which on Windows is *Roaming* AppData —
+/// the wrong place to sync a multi-hundred-MB cache.
 fn get_db_path(scan_root: &std::path::Path) -> Option<PathBuf> {
     let canonical = scan_root.canonicalize().ok()?;
     let hash = blake3::hash(canonical.to_string_lossy().as_bytes());
     let hash_str = &hash.to_hex()[..16]; // First 16 chars for shorter filename
+    let file_name = format!("{}.db", hash_str);
 
-    dirs::config_dir().map(|p| {
-        p.join(APP_DIR_NAME)
-            .join("audio")
-            .join(format!("{}.db", hash_str))
-    })
+    let new_dir = dirs::cache_dir()?.join(APP_DIR_NAME).join("audio");
+    let new_path = new_dir.join(&file_name);
+
+    // One-time migration from the legacy config-dir location. Only move a
+    // cleanly closed database: if WAL/SHM sidecars exist, leave it behind
+    // and let the new location rebuild from scratch.
+    if !new_path.exists() {
+        if let Some(old_dir) = dirs::config_dir().map(|p| p.join(APP_DIR_NAME).join("audio")) {
+            let old_path = old_dir.join(&file_name);
+            let has_sidecars = old_dir.join(format!("{}-wal", file_name)).exists()
+                || old_dir.join(format!("{}-shm", file_name)).exists();
+            if old_path.exists() && !has_sidecars {
+                let _ = std::fs::create_dir_all(&new_dir);
+                let _ = std::fs::rename(&old_path, &new_path);
+            }
+        }
+    }
+
+    Some(new_path)
 }
 
 /// A single audio file entry

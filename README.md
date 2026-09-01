@@ -8,10 +8,10 @@ terminal file manager written in Rust. It combines Miller columns with a
 staged, text-editing-inspired workflow: edit directory entries in memory,
 review the resulting filesystem operations, then apply them together.
 
-This is an early `0.1.0` release. The core file manager is usable, but several
-tool choices are intentionally opinionated and currently hard-coded. Those
-integrations are documented below; making them configurable is part of the
-roadmap.
+This is an early `0.1.0` release. The core file manager is usable. The
+editor, CSV viewer, and Git TUI commands are configurable (see
+Configuration); the remaining tool integrations are documented below and are
+still intentionally opinionated and hard-coded.
 
 ## Highlights
 
@@ -49,12 +49,12 @@ command enables a specific integration:
 
 | Command or application | Current use |
 |---|---|
-| `nvim` | Opens text files and directories; also edits the FFmpeg job template |
-| `csvlens` | Opens `.csv` files with `csvlens --ignore-case` |
+| `nvim` (configurable) | Default editor for text files, directories, and the FFmpeg job template; override with the `editor` setting or `$VISUAL`/`$EDITOR` |
+| `csvlens` (configurable) | Default `.csv` viewer (`csvlens --ignore-case`); override with the `csv_viewer` setting |
 | `rg` | Powers content grep (`g`, `G`, and `--grep`) |
 | `zoxide` | Powers directory jumping with `z`; browsing also trains its frecency database |
 | `git` | Built-in status, pull, push, and commit actions |
-| `lazygit` | Opens the lazygit TUI with `Space`, then `l` |
+| `lazygit` (configurable) | Default Git TUI on `Space`, then `l`; override with the `git_tui` setting |
 | `ffprobe` and `ffmpeg` | Media inspection and the FFmpeg editor |
 | `open`, `xdg-open`, or `cmd` | Opens non-text files with the platform default |
 | `explorer` or the platform opener | Reveals a selected file |
@@ -175,7 +175,16 @@ Passing a file as `PATH` opens its parent directory and selects that file.
 
 The `--nvim` mode is an integration mode: it emits an edit, split, vertical
 split, or tab action after the TUI exits instead of spawning Neovim itself.
-Its output format is experimental.
+The output is a single line of five tab-separated fields:
+
+```text
+action<TAB>path<TAB>line<TAB>col<TAB>cwd
+```
+
+`action` is `edit`, `split`, `vsplit`, or `tabedit`; `line` and `col` are
+empty when no position is known. Tabs replaced the earlier `:` separator,
+which was ambiguous for paths containing colons. Paths containing a tab are
+not representable.
 
 ## Quick start
 
@@ -377,6 +386,15 @@ written to the new location.
 | `audio_skip_silence` | `false` | Skip detected silence during playback |
 | `audio_volume` | `1.0` | Linear volume, clamped from `0.0` to `4.0` (+12 dB) |
 | `audio_analyzer_gradient` | `false` | Use a gradient in the spectrum analyzer |
+| `editor` | unset | Editor command line; unset falls back to `$VISUAL`, then `$EDITOR`, then `nvim` |
+| `csv_viewer` | unset | CSV viewer command line; unset falls back to `csvlens --ignore-case` |
+| `git_tui` | unset | Git TUI command line; unset falls back to `lazygit` |
+
+Tool command lines may contain arguments; quote a path that contains spaces
+(`editor="C:\Program Files\Editor\ed.exe" -w`). Vim-family editors (a
+program name containing `vim`, or `vi`) additionally receive `--cmd "cd
+<work dir>"` and `+<line>` arguments where appropriate; other editors are
+invoked with just the file path.
 
 Per-directory sort overrides are stored as managed `dir_sort:<path>=<sort>`
 entries.
@@ -388,16 +406,25 @@ Other state locations:
 - Personal themes: `~/.config/peak-fm/themes` on Unix/macOS,
   `%LOCALAPPDATA%\peak-fm\themes` on Windows
 - Waveforms: `~/.cache/peak-fm/waveforms`
-- Audio indexes: the platform config directory under `peak-fm/audio`
+- Audio indexes: the platform cache directory under `peak-fm/audio`
+  (`~/.cache` on Linux, `~/Library/Caches` on macOS, `%LOCALAPPDATA%` on
+  Windows). An index left in the old config-directory location by a previous
+  build is moved automatically.
 - Last directory: the system temp directory's `peak-fm-lastdir`
 
 ## Current limitations and roadmap
 
-- Editor, CSV viewer, Git TUI, media tools, and platform commands are hard-coded.
+- Media tools (`ffmpeg`/`ffprobe`), `rg`, `zoxide`, and the platform
+  open/reveal commands are hard-coded. The editor, CSV viewer, and Git TUI
+  are configurable.
+- Keybindings are not remappable.
 - Kitty is the only supported inline-image protocol.
-- The custom Neovim selection output is experimental.
-- External command configuration, editor fallbacks, additional image
-  protocols, and less opinionated platform integrations are planned.
+- Additional image protocols, keybinding configuration, and less opinionated
+  platform integrations are planned.
+- The compatibility fallbacks for the previous private build (the legacy
+  `fm` settings location and `.fmignore` files) are deprecated and will be
+  removed in 1.0. Legacy settings are migrated to the new location
+  automatically on first load.
 
 ## Development
 
@@ -409,8 +436,8 @@ cargo clippy --locked --all-targets -- -D warnings -D clippy::all
 cargo build --locked --release --bins
 ```
 
-CI runs formatting, debug builds, tests, Clippy, and command smoke tests on
-Linux, macOS, and Windows. Linux also verifies the Cargo release package.
+There is currently no hosted CI; the commands above are the expected checks
+before every change, and all of them must pass warning-free.
 
 ## License
 

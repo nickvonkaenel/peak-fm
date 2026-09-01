@@ -173,8 +173,11 @@ impl SpectrumAnalyzer {
         // Apply 4.5 dB/octave slope correction
         self.apply_slope(&mut magnitudes);
 
-        // Get params (should always be Some at this point)
-        let params = self.params.as_ref().expect("params should be initialized");
+        // The caller initializes params before invoking process_fft; if that
+        // invariant is ever broken, degrade to silence instead of aborting.
+        let Some(params) = self.params.as_ref() else {
+            return vec![0.0; num_bands];
+        };
 
         // Map FFT bins to constant-Q bands with octave smoothing
         let raw_bands = self.map_to_constant_q_bands(&magnitudes, params);

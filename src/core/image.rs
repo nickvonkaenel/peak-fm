@@ -21,14 +21,9 @@ pub fn is_image(path: &Path) -> bool {
 
 /// Encoded image data ready for display
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct ImagePreview {
     /// The encoded escape sequence bytes
     pub data: Vec<u8>,
-    /// Width in terminal cells
-    pub cell_width: u16,
-    /// Height in terminal cells
-    pub cell_height: u16,
 }
 
 impl ImagePreview {
@@ -79,11 +74,7 @@ impl ImagePreview {
             },
         )?;
 
-        Ok(Self {
-            data,
-            cell_width,
-            cell_height,
-        })
+        Ok(Self { data })
     }
 }
 

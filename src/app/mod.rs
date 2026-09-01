@@ -22,8 +22,8 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode, Clear, ClearType};
 use std::sync::mpsc::Receiver;
 
 use crate::config::Config;
+use crate::core::audio::AudioPlayer;
 use crate::core::image::{load_image_async, ImageLoadResult};
-use crate::core::player::AudioPlayer;
 use crate::core::{
     available_themes, compute_diff, current_theme, load_preview, set_theme, theme_load_warnings,
     BufferLine, DisplayInfo, FsOperation, GlobalOperationStore, GrepMatch, GrepModeState, Pane,
@@ -125,6 +125,9 @@ pub struct App {
     pub _leader_time: Option<Instant>, // When leader key was pressed (reserved for future use)
     pub original_theme: Option<String>, // Original theme before entering theme selector (for preview)
     pub original_is_dir: bool,          // Was the line a directory when we entered insert mode?
+    pub editor_cmd: Vec<String>,        // Resolved editor command line (config/$VISUAL/$EDITOR)
+    pub csv_cmd: Vec<String>,           // Resolved CSV viewer command line
+    pub git_tui_cmd: Vec<String>,       // Resolved Git TUI command line
 }
 
 /// Quote a string for the system shell so paths with spaces/specials survive.
@@ -227,6 +230,9 @@ impl App {
         let audio_skip_silence = config.audio_skip_silence;
         let audio_volume = config.audio_volume;
         let audio_analyzer_gradient = config.audio_analyzer_gradient;
+        let editor_cmd = config.editor_command();
+        let csv_cmd = config.csv_viewer_command();
+        let git_tui_cmd = config.git_tui_command();
 
         // Set the theme from config. An unavailable personal theme falls back
         // safely while still surfacing a useful startup warning.
@@ -318,6 +324,9 @@ impl App {
             _leader_time: None,
             original_theme: None,
             original_is_dir: false,
+            editor_cmd,
+            csv_cmd,
+            git_tui_cmd,
         };
 
         // Pre-select a file if specified
@@ -644,6 +653,27 @@ impl App {
         }
     }
 
+    /// Build a `Command` from a resolved command line (program + fixed args).
+    fn command_from(parts: &[String]) -> Command {
+        let mut cmd = Command::new(parts.first().map(String::as_str).unwrap_or(""));
+        cmd.args(&parts[1..]);
+        cmd
+    }
+
+    /// Whether the configured editor is vim-family (`vi`, `vim`, `nvim`,
+    /// `gvim`, ...). Only vim-family editors get the `--cmd "cd ..."` and
+    /// `+<line>` arguments; other editors receive just the file path.
+    fn editor_is_vim(&self) -> bool {
+        self.editor_cmd
+            .first()
+            .and_then(|program| Path::new(program).file_stem())
+            .map(|stem| {
+                let stem = stem.to_string_lossy().to_lowercase();
+                stem == "vi" || stem.contains("vim")
+            })
+            .unwrap_or(false)
+    }
+
     pub fn open_file(&mut self, path: &PathBuf) -> io::Result<bool> {
         let filename = path
             .file_name()
@@ -659,10 +689,7 @@ impl App {
         if is_csv {
             ratatui::restore();
             let _ = execute!(io::stdout(), Clear(ClearType::All));
-            let status = Command::new("csvlens")
-                .arg("--ignore-case")
-                .arg(path)
-                .status();
+            let status = Self::command_from(&self.csv_cmd).arg(path).status();
             if self.pick_mode {
                 self.should_quit = true;
                 return Ok(true);
@@ -700,15 +727,16 @@ impl App {
                 strip_windows_prefix(&path.to_string_lossy())
             };
 
-            // Open in neovim with work_dir as working directory (set by zoxide or Ctrl+T)
-            // Use --cmd to set directory before file loads (important for LSP)
+            // Open in the configured editor with work_dir as working
+            // directory (set by zoxide or Ctrl+T). For vim-family editors,
+            // use --cmd to set the directory before the file loads
+            // (important for LSP).
             let work_dir_str = strip_windows_prefix(&self.work_dir.to_string_lossy());
-            let status = Command::new("nvim")
-                .arg("--cmd")
-                .arg(format!("cd {}", work_dir_str))
-                .arg(&path_str)
-                .current_dir(&self.work_dir)
-                .status();
+            let mut cmd = Self::command_from(&self.editor_cmd);
+            if self.editor_is_vim() {
+                cmd.arg("--cmd").arg(format!("cd {}", work_dir_str));
+            }
+            let status = cmd.arg(&path_str).current_dir(&self.work_dir).status();
 
             // In pick mode, quit after editor closes
             if self.pick_mode {
@@ -799,16 +827,6 @@ impl App {
     pub fn nvim_pick(&mut self, action: NvimAction) {
         self.nvim_result = Some(action);
         self.should_quit = true;
-    }
-
-    /// Pick current file for edit in nvim
-    #[allow(dead_code)]
-    pub fn nvim_edit(&mut self) {
-        if let Some(path) = self.current.selected_path() {
-            if path.is_file() {
-                self.nvim_pick(NvimAction::Edit(path, None));
-            }
-        }
     }
 
     /// Pick current file for horizontal split in nvim
@@ -1679,25 +1697,21 @@ impl App {
     }
 
     pub fn open_cwd_in_editor(&mut self) -> io::Result<bool> {
-        let path = self.cwd.to_string_lossy().to_string();
-        // Remove Windows extended-length path prefix for nvim compatibility
-        #[cfg(target_os = "windows")]
-        let path = path
-            .strip_prefix(r"\\?\")
-            .map(str::to_string)
-            .unwrap_or(path);
-        self.spawn_tui_command("nvim", &[&path])
+        let path = self.cwd.clone();
+        self.open_path_in_editor(&path)
     }
 
     pub fn open_path_in_editor(&mut self, path: &PathBuf) -> io::Result<bool> {
         let path_str = path.to_string_lossy().to_string();
-        // Remove Windows extended-length path prefix for nvim compatibility
+        // Remove Windows extended-length path prefix for editor compatibility
         #[cfg(target_os = "windows")]
         let path_str = path_str
             .strip_prefix(r"\\?\")
             .map(str::to_string)
             .unwrap_or(path_str);
-        self.spawn_tui_command("nvim", &[&path_str])
+        let mut cmd = Self::command_from(&self.editor_cmd);
+        cmd.arg(&path_str).current_dir(&self.cwd);
+        self.spawn_tui_command(cmd)
     }
 
     pub fn reveal_in_finder(&mut self, path: &PathBuf) {
@@ -1735,7 +1749,7 @@ impl App {
         }
     }
 
-    /// Launch lazygit in work directory if .git exists
+    /// Launch the configured Git TUI in the work directory if .git exists
     pub fn launch_lazygit(&mut self) -> io::Result<bool> {
         let git_dir = self.work_dir.join(".git");
         if !git_dir.exists() {
@@ -1743,28 +1757,23 @@ impl App {
             return Ok(false);
         }
 
-        self.spawn_tui_command_in("lazygit", &[], &self.work_dir.clone())
+        let mut cmd = Self::command_from(&self.git_tui_cmd);
+        cmd.current_dir(&self.work_dir);
+        self.spawn_tui_command(cmd)
     }
 
-    /// Spawn a TUI command without flashing back to the main terminal.
-    /// Keeps the alternate screen, just disables raw mode for the child process.
-    fn spawn_tui_command(&mut self, cmd: &str, args: &[&str]) -> io::Result<bool> {
-        self.spawn_tui_command_in(cmd, args, &self.cwd.clone())
-    }
+    /// Suspend the TUI and run a child program, then schedule a reinit.
+    /// Uses the same teardown as `open_file` (leave the alternate screen and
+    /// raw mode) so every external-program handoff leaves the terminal in
+    /// one known state.
+    fn spawn_tui_command(&mut self, mut cmd: Command) -> io::Result<bool> {
+        let program = cmd.get_program().to_string_lossy().to_string();
 
-    /// Spawn a TUI command in a specific directory
-    fn spawn_tui_command_in(
-        &mut self,
-        cmd: &str,
-        args: &[&str],
-        dir: &PathBuf,
-    ) -> io::Result<bool> {
-        // Disable raw mode but stay in alternate screen (no flash)
-        disable_raw_mode()?;
+        ratatui::restore();
         // Clear screen for clean handoff to external program (fixes Windows artifacts)
         execute!(io::stdout(), Clear(ClearType::All))?;
 
-        let status = Command::new(cmd).args(args).current_dir(dir).status();
+        let status = cmd.status();
 
         // In pick mode, quit after command exits
         if self.pick_mode {
@@ -1772,16 +1781,14 @@ impl App {
             return Ok(true);
         }
 
-        // Re-enable raw mode
-        enable_raw_mode()?;
-
-        // Signal that terminal needs to be reinitialized (redrawn)
+        // Signal that terminal needs to be reinitialized (redrawn); the main
+        // loop re-enters raw mode and the alternate screen.
         self.needs_reinit = true;
 
         match status {
             Ok(_) => Ok(true),
             Err(e) => {
-                self.set_status(format!("Error opening {}: {}", cmd, e));
+                self.set_status(format!("Error opening {}: {}", program, e));
                 Ok(true)
             }
         }
@@ -2082,12 +2089,6 @@ impl App {
     /// Clear all marked files
     pub fn clear_marks(&mut self) {
         self.marked_files.clear();
-    }
-
-    /// Check if a path is marked
-    #[allow(dead_code)]
-    pub fn is_marked(&self, path: &PathBuf) -> bool {
-        self.marked_files.contains(path)
     }
 
     /// Get the number of marked files

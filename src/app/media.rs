@@ -263,8 +263,9 @@ impl App {
         // Format times based on duration
         let (start_time, end_time) = Self::format_times_for_duration(&media_info.duration);
 
-        // Create temp YAML with template
-        let temp_path = std::env::temp_dir().join(crate::paths::FFMPEG_EDIT_FILE_NAME);
+        // Create temp YAML with template, named per-process so concurrent
+        // instances don't clobber each other's recipe.
+        let temp_path = crate::paths::ffmpeg_edit_file();
 
         // Build streams info comment
         let streams_info = match (media_info.is_video, media_info.has_audio) {
@@ -334,15 +335,15 @@ output: "{}"
         // Record mtime before editing
         let before_mtime = fs::metadata(&temp_path)?.modified()?;
 
-        // Restore terminal and open in nvim
+        // Restore terminal and open in the configured editor
         ratatui::restore();
         let _ = execute!(io::stdout(), Clear(ClearType::All));
 
-        let status = Command::new("nvim")
-            .arg("+7") // Position cursor at start line
-            .arg(&temp_path)
-            .current_dir(&self.cwd)
-            .status();
+        let mut cmd = Self::command_from(&self.editor_cmd);
+        if self.editor_is_vim() {
+            cmd.arg("+7"); // Position cursor at start line
+        }
+        let status = cmd.arg(&temp_path).current_dir(&self.cwd).status();
 
         self.needs_reinit = true;
 
@@ -514,7 +515,7 @@ output: "{}"
 
     fn ensure_audio_player(&mut self) -> bool {
         if self.audio_player.is_none() {
-            self.audio_player = crate::core::player::AudioPlayer::new();
+            self.audio_player = crate::core::audio::AudioPlayer::new();
         }
         self.audio_player.is_some()
     }

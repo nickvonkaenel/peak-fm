@@ -411,3 +411,59 @@ fn parse_rg_line(line: &str, root: &PathBuf) -> Option<GrepMatch> {
         line: content.to_string(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root() -> PathBuf {
+        PathBuf::from("relative-root-that-matches-nothing")
+    }
+
+    #[test]
+    fn parses_path_line_col_and_content() {
+        let m = parse_rg_line("src/main.rs:12:5:let x = 1;", &root()).unwrap();
+        assert_eq!(m.path, PathBuf::from("src/main.rs"));
+        assert_eq!(m.line_num, 12);
+        assert_eq!(m.col_num, 5);
+        assert_eq!(m.line, "let x = 1;");
+    }
+
+    #[test]
+    fn keeps_colons_inside_the_matched_content() {
+        let m = parse_rg_line("a.rs:1:2:key: value: more", &root()).unwrap();
+        assert_eq!(m.line, "key: value: more");
+    }
+
+    #[test]
+    fn empty_content_is_a_valid_match() {
+        let m = parse_rg_line("a.rs:1:2:", &root()).unwrap();
+        assert_eq!(m.line, "");
+    }
+
+    #[test]
+    fn malformed_lines_are_rejected() {
+        assert!(parse_rg_line("no separators at all", &root()).is_none());
+        assert!(parse_rg_line("a.rs:notanumber:2:content", &root()).is_none());
+        assert!(parse_rg_line("a.rs:1:notanumber:content", &root()).is_none());
+        assert!(parse_rg_line("", &root()).is_none());
+    }
+
+    #[test]
+    fn strips_search_root_from_display_path() {
+        let root = PathBuf::from("/proj");
+        let m = parse_rg_line("/proj/src/a.rs:3:4:x", &root).unwrap();
+        assert_eq!(m.path, PathBuf::from("src/a.rs"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_drive_letter_is_not_a_field_separator() {
+        let root = PathBuf::from(r"C:\proj");
+        let m = parse_rg_line(r"C:\proj\a.rs:10:5:content", &root).unwrap();
+        assert_eq!(m.path, PathBuf::from("a.rs"));
+        assert_eq!(m.line_num, 10);
+        assert_eq!(m.col_num, 5);
+        assert_eq!(m.line, "content");
+    }
+}

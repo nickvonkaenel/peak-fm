@@ -17,6 +17,45 @@ pub(super) fn format_size(bytes: u64) -> String {
     }
 }
 
+/// Local calendar time for a Unix timestamp: (year, month, day, hour, min).
+/// Month and day are 1-based.
+fn local_civil_time(timestamp: i64) -> Option<(i32, i32, i32, i32, i32)> {
+    use std::mem::MaybeUninit;
+
+    let mut tm = MaybeUninit::<libc::tm>::uninit();
+    let time_t = timestamp as libc::time_t;
+
+    #[cfg(unix)]
+    // SAFETY: localtime_r is thread-safe and writes to our buffer
+    let ok = !unsafe { libc::localtime_r(&time_t, tm.as_mut_ptr()) }.is_null();
+    #[cfg(windows)]
+    // SAFETY: localtime_s writes to our buffer and reports failure
+    let ok = unsafe { libc::localtime_s(tm.as_mut_ptr(), &time_t) } == 0;
+
+    if !ok {
+        return None;
+    }
+    // SAFETY: the call above succeeded, so tm is initialized
+    let tm = unsafe { tm.assume_init() };
+    Some((
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+    ))
+}
+
+/// Convert a 24-hour value to 12-hour clock with am/pm suffix.
+fn twelve_hour(hour: i32) -> (i32, &'static str) {
+    match hour {
+        0 => (12, "am"),
+        1..=11 => (hour, "am"),
+        12 => (12, "pm"),
+        _ => (hour - 12, "pm"),
+    }
+}
+
 /// Format time in local timezone
 /// Today: "01:25 pm", Other days: "23-02-25" (YY-MM-DD)
 pub(super) fn format_time(time: std::time::SystemTime) -> String {
@@ -25,175 +64,21 @@ pub(super) fn format_time(time: std::time::SystemTime) -> String {
     let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     let timestamp = duration.as_secs() as i64;
 
-    // Get local time components using libc
-    #[cfg(unix)]
-    let (year, month, day, hour, min, local_days) = {
-        use std::mem::MaybeUninit;
-
-        let mut tm = MaybeUninit::<libc::tm>::uninit();
-        let time_t = timestamp as libc::time_t;
-
-        // SAFETY: localtime_r is thread-safe and writes to our buffer
-        let result = unsafe { libc::localtime_r(&time_t, tm.as_mut_ptr()) };
-
-        if result.is_null() {
-            return "???".to_string();
-        }
-
-        let tm = unsafe { tm.assume_init() };
-        let year = tm.tm_year + 1900;
-        let month = tm.tm_mon + 1;
-        let day = tm.tm_mday;
-        let hour = tm.tm_hour;
-        let min = tm.tm_min;
-        // Days since epoch in local time (tm_yday + years worth of days)
-        let local_days =
-            tm.tm_yday as i64 + (year as i64 - 1970) * 365 + ((year as i64 - 1969) / 4);
-
-        (year, month, day, hour, min, local_days)
+    let Some((year, month, day, hour, min)) = local_civil_time(timestamp) else {
+        return "???".to_string();
     };
 
-    #[cfg(windows)]
-    let (year, month, day, hour, min, local_days) = {
-        use std::mem::MaybeUninit;
-
-        let mut tm = MaybeUninit::<libc::tm>::uninit();
-        let time_t = timestamp as libc::time_t;
-        let result = unsafe { libc::localtime_s(tm.as_mut_ptr(), &time_t) };
-
-        if result != 0 {
-            // Fallback to UTC
-            let secs_per_day = 86400i64;
-            let days = timestamp / secs_per_day;
-            let h = ((timestamp % secs_per_day) / 3600) as i32;
-            let m = ((timestamp % 3600) / 60) as i32;
-            (1970i32, 1i32, 1i32, h, m, days)
-        } else {
-            let tm = unsafe { tm.assume_init() };
-            let year = tm.tm_year + 1900;
-            let month = tm.tm_mon + 1;
-            let day = tm.tm_mday;
-            let hour = tm.tm_hour;
-            let min = tm.tm_min;
-
-            // Calculate days since epoch for "today" comparison
-            let mut days_since_epoch = 0i64;
-            for y in 1970..year {
-                days_since_epoch += if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) {
-                    366
-                } else {
-                    365
-                };
-            }
-            let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-            let days_in_month = [
-                31,
-                if is_leap { 29 } else { 28 },
-                31,
-                30,
-                31,
-                30,
-                31,
-                31,
-                30,
-                31,
-                30,
-                31,
-            ];
-            for &d in &days_in_month[..month as usize - 1] {
-                days_since_epoch += d as i64;
-            }
-            days_since_epoch += (day - 1) as i64;
-
-            (year, month, day, hour, min, days_since_epoch)
-        }
-    };
-
-    // Get current local time for "today" comparison
     let now_timestamp = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-
-    #[cfg(unix)]
-    let current_local_days = {
-        use std::mem::MaybeUninit;
-
-        let mut tm = MaybeUninit::<libc::tm>::uninit();
-        let time_t = now_timestamp as libc::time_t;
-        let result = unsafe { libc::localtime_r(&time_t, tm.as_mut_ptr()) };
-
-        if result.is_null() {
-            0i64
-        } else {
-            let tm = unsafe { tm.assume_init() };
-            let now_year = (tm.tm_year + 1900) as i64;
-            tm.tm_yday as i64 + (now_year - 1970) * 365 + ((now_year - 1969) / 4)
-        }
-    };
-
-    #[cfg(windows)]
-    let current_local_days = {
-        use std::mem::MaybeUninit;
-
-        let mut tm = MaybeUninit::<libc::tm>::uninit();
-        let time_t = now_timestamp as libc::time_t;
-        let result = unsafe { libc::localtime_s(tm.as_mut_ptr(), &time_t) };
-
-        if result != 0 {
-            0i64
-        } else {
-            let tm = unsafe { tm.assume_init() };
-            let year = tm.tm_year + 1900;
-            let month = tm.tm_mon + 1;
-            let day = tm.tm_mday;
-
-            // Calculate days since epoch
-            let mut days = 0i64;
-            for y in 1970..year {
-                days += if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) {
-                    366
-                } else {
-                    365
-                };
-            }
-            let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-            let days_in_month = [
-                31,
-                if is_leap { 29 } else { 28 },
-                31,
-                30,
-                31,
-                30,
-                31,
-                31,
-                30,
-                31,
-                30,
-                31,
-            ];
-            for &d in &days_in_month[..month as usize - 1] {
-                days += d as i64;
-            }
-            days += (day - 1) as i64;
-
-            days
-        }
-    };
-
-    let is_today = local_days == current_local_days;
+    let is_today = local_civil_time(now_timestamp)
+        .map(|(now_year, now_month, now_day, _, _)| (now_year, now_month, now_day))
+        == Some((year, month, day));
 
     if is_today {
         // Today - show time like "01:25 pm"
-        let (hour12, ampm) = if hour == 0 {
-            (12, "am")
-        } else if hour < 12 {
-            (hour, "am")
-        } else if hour == 12 {
-            (12, "pm")
-        } else {
-            (hour - 12, "pm")
-        };
+        let (hour12, ampm) = twelve_hour(hour);
         format!("{:02}:{:02} {}", hour12, min, ampm)
     } else {
         // Different day - show date like "23-02-25" (YY-MM-DD)
@@ -218,6 +103,69 @@ pub(super) fn format_mode(mode: u32) -> String {
             "r--".to_string()
         } else {
             "rw-".to_string()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn format_size_picks_unit_by_magnitude() {
+        assert_eq!(format_size(0), "0B");
+        assert_eq!(format_size(1023), "1023B");
+        assert_eq!(format_size(1024), "1.0K");
+        assert_eq!(format_size(1536), "1.5K");
+        assert_eq!(format_size(5 * 1024 * 1024), "5.0M");
+        assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3.0G");
+    }
+
+    #[test]
+    fn twelve_hour_handles_midnight_noon_and_pm() {
+        assert_eq!(twelve_hour(0), (12, "am"));
+        assert_eq!(twelve_hour(1), (1, "am"));
+        assert_eq!(twelve_hour(11), (11, "am"));
+        assert_eq!(twelve_hour(12), (12, "pm"));
+        assert_eq!(twelve_hour(13), (1, "pm"));
+        assert_eq!(twelve_hour(23), (11, "pm"));
+    }
+
+    #[test]
+    fn format_time_uses_clock_for_today_and_date_otherwise() {
+        // The current instant is always "today": hh:mm am/pm.
+        let today = format_time(SystemTime::now());
+        assert!(
+            today.ends_with(" am") || today.ends_with(" pm"),
+            "today should format as a clock time, got '{}'",
+            today
+        );
+        assert_eq!(today.as_bytes()[2], b':');
+
+        // 48 hours ago is never "today": yy-mm-dd.
+        let past = format_time(SystemTime::now() - Duration::from_secs(48 * 3600));
+        assert_eq!(
+            past.len(),
+            8,
+            "date form should be yy-mm-dd, got '{}'",
+            past
+        );
+        assert_eq!(past.as_bytes()[2], b'-');
+        assert_eq!(past.as_bytes()[5], b'-');
+    }
+
+    #[test]
+    fn format_mode_octal_or_readonly_marker() {
+        #[cfg(unix)]
+        {
+            assert_eq!(format_mode(0o100755), "755");
+            assert_eq!(format_mode(0o644), "644");
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(format_mode(0o444), "r--");
+            assert_eq!(format_mode(0o666), "rw-");
         }
     }
 }

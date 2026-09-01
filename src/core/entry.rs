@@ -27,12 +27,10 @@ pub enum EntryKind {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct Entry {
     pub id: EntryId,
     pub name: String,
     pub kind: EntryKind,
-    pub path: PathBuf,
     pub size: Option<u64>,
     pub modified: Option<SystemTime>,
     pub mode: Option<u32>, // File permissions/mode
@@ -41,10 +39,5 @@ pub struct Entry {
 impl Entry {
     pub fn is_dir(&self) -> bool {
         matches!(self.kind, EntryKind::Directory)
-    }
-
-    #[allow(dead_code)]
-    pub fn is_symlink(&self) -> bool {
-        matches!(self.kind, EntryKind::Symlink(_))
     }
 }

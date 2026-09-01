@@ -200,6 +200,8 @@ pub struct AudioPlayer {
     pitch: Arc<Mutex<f32>>,
     play_start_time: Arc<Mutex<Option<Instant>>>,
     paused_position: Arc<Mutex<Duration>>,
+    /// Total duration reported by the decoder for the current file, if known.
+    duration: Mutex<Option<Duration>>,
     analyzer_sender: Option<SyncSender<(Vec<f32>, u16, u32)>>,
 }
 
@@ -216,6 +218,7 @@ impl AudioPlayer {
             pitch: Arc::new(Mutex::new(1.0)),
             play_start_time: Arc::new(Mutex::new(None)),
             paused_position: Arc::new(Mutex::new(Duration::from_secs(0))),
+            duration: Mutex::new(None),
             analyzer_sender: None,
         })
     }
@@ -249,6 +252,7 @@ impl AudioPlayer {
 
         // Check channel count and convert 5-channel to 6-channel if needed
         let channels = decoded.channels();
+        let total_duration = decoded.total_duration();
         let converted = decoded.convert_samples::<f32>();
 
         // Create new sink - suppress stderr from rodio/cpal when device is unavailable
@@ -285,6 +289,7 @@ impl AudioPlayer {
         // Update state
         *self.current_sink.lock() = Some(sink);
         *self.current_file.lock() = Some(path);
+        *self.duration.lock() = total_duration;
 
         // Reset time tracking
         *self.play_start_time.lock() = Some(Instant::now());
@@ -335,6 +340,12 @@ impl AudioPlayer {
         *self.current_file.lock() = None;
         *self.play_start_time.lock() = None;
         *self.paused_position.lock() = Duration::from_secs(0);
+        *self.duration.lock() = None;
+    }
+
+    /// Total duration of the current file as reported by the decoder.
+    pub fn duration(&self) -> Option<Duration> {
+        *self.duration.lock()
     }
 
     pub fn is_playing(&self) -> bool {

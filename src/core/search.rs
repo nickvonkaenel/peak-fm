@@ -313,12 +313,6 @@ impl SearchModeState {
         self.nucleo.snapshot().matched_item_count()
     }
 
-    /// Get the total number of items
-    #[allow(dead_code)]
-    pub fn total_count(&self) -> u32 {
-        self.nucleo.snapshot().item_count()
-    }
-
     /// Move selection by delta, optionally wrapping around at boundaries
     pub fn move_selection(&mut self, delta: isize, wrap: bool) {
         let count = self.matched_count() as usize;

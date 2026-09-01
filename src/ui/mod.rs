@@ -1129,7 +1129,9 @@ fn render_audio_player(
 
     // Build progress bar
     let progress = if is_active {
-        player.and_then(|p| p.progress()).unwrap_or(0.0)
+        player
+            .and_then(|p| p.duration().map(|d| p.progress(d)))
+            .unwrap_or(0.0)
     } else {
         0.0
     };

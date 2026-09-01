@@ -39,7 +39,11 @@ struct Args {
 }
 
 fn parse_args() -> io::Result<Args> {
-    let mut args = std::env::args().skip(1);
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from(args: impl IntoIterator<Item = String>) -> io::Result<Args> {
+    let mut args = args.into_iter();
     let mut path: Option<PathBuf> = None;
     let mut search = false;
     let mut grep = false;
@@ -133,6 +137,22 @@ fn parse_args() -> io::Result<Args> {
 pub fn run_cli() -> io::Result<()> {
     let args = parse_args()?;
 
+    // Restore the terminal before the default panic output runs. Without
+    // this, any panic leaves the user's shell in raw mode inside the
+    // alternate screen, with the panic message invisible.
+    let default_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
+        let _ = disable_raw_mode();
+        let _ = execute!(
+            io::stdout(),
+            LeaveAlternateScreen,
+            SetCursorStyle::DefaultUserShape,
+            crossterm::cursor::Show
+        );
+        default_panic_hook(info);
+    }));
+
     // Enable raw mode and alternate screen with true color support
     enable_raw_mode()?;
     let mut stdout = stdout();
@@ -160,54 +180,18 @@ pub fn run_cli() -> io::Result<()> {
     // Restore terminal
     use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    let _ = execute!(
+        io::stdout(),
+        LeaveAlternateScreen,
+        SetCursorStyle::DefaultUserShape,
+        crossterm::cursor::Show
+    );
 
     // Output nvim result if in nvim mode
-    if let Some(action) = app.nvim_result {
-        use app::NvimAction;
-
-        // Helper to clean Windows extended-length path prefix
-        let clean_path = |path: &PathBuf| -> String {
-            let path_str = path.display().to_string();
-            #[cfg(target_os = "windows")]
-            {
-                if let Some(stripped) = path_str.strip_prefix(r"\\?\") {
-                    return stripped.to_string();
-                }
-            }
-            path_str
-        };
-
+    if let Some(action) = &app.nvim_result {
         // Include work_dir in output so neovim can update its working directory
-        let cwd_str = clean_path(&app.work_dir);
-
-        let output = match action {
-            NvimAction::Edit(path, pos) => match pos {
-                Some((line, col)) => {
-                    format!("edit:{}:{}:{}:{}", clean_path(&path), line, col, cwd_str)
-                }
-                None => format!("edit:{}:::{}", clean_path(&path), cwd_str),
-            },
-            NvimAction::Split(path, pos) => match pos {
-                Some((line, col)) => {
-                    format!("split:{}:{}:{}:{}", clean_path(&path), line, col, cwd_str)
-                }
-                None => format!("split:{}:::{}", clean_path(&path), cwd_str),
-            },
-            NvimAction::Vsplit(path, pos) => match pos {
-                Some((line, col)) => {
-                    format!("vsplit:{}:{}:{}:{}", clean_path(&path), line, col, cwd_str)
-                }
-                None => format!("vsplit:{}:::{}", clean_path(&path), cwd_str),
-            },
-            NvimAction::Tab(path, pos) => match pos {
-                Some((line, col)) => {
-                    format!("tabedit:{}:{}:{}:{}", clean_path(&path), line, col, cwd_str)
-                }
-                None => format!("tabedit:{}:::{}", clean_path(&path), cwd_str),
-            },
-        };
-        println!("{}", output);
+        let cwd_str = clean_path_str(&app.work_dir);
+        println!("{}", format_nvim_output(action, &cwd_str));
     }
 
     // Write last directory to temp file for shell wrapper
@@ -219,9 +203,74 @@ pub fn run_cli() -> io::Result<()> {
         .strip_prefix(r"\\?\")
         .map(str::to_string)
         .unwrap_or(cwd_str);
-    let _ = std::fs::write(lastdir_path, cwd_str.as_bytes());
+    write_last_dir(&lastdir_path, &cwd_str);
 
     result
+}
+
+/// Render a path for external consumers, stripping the Windows
+/// extended-length prefix (`\\?\`).
+fn clean_path_str(path: &std::path::Path) -> String {
+    let path_str = path.display().to_string();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(stripped) = path_str.strip_prefix(r"\\?\") {
+            return stripped.to_string();
+        }
+    }
+    path_str
+}
+
+/// Render the `--nvim` integration line for a picked action.
+///
+/// Output format (v1): five tab-separated fields
+/// `action<TAB>path<TAB>line<TAB>col<TAB>cwd`, where `action` is one of
+/// `edit`, `split`, `vsplit`, or `tabedit`, and `line`/`col` are empty when
+/// no position is known. Tabs replaced the previous `:` separator because
+/// paths routinely contain colons (Windows drive letters, timestamped
+/// names); a path containing a tab is not representable.
+fn format_nvim_output(action: &app::NvimAction, cwd: &str) -> String {
+    use app::NvimAction;
+    let (verb, path, pos) = match action {
+        NvimAction::Edit(path, pos) => ("edit", path, pos),
+        NvimAction::Split(path, pos) => ("split", path, pos),
+        NvimAction::Vsplit(path, pos) => ("vsplit", path, pos),
+        NvimAction::Tab(path, pos) => ("tabedit", path, pos),
+    };
+    let (line, col) = match pos {
+        Some((line, col)) => (line.to_string(), col.to_string()),
+        None => (String::new(), String::new()),
+    };
+    format!(
+        "{}\t{}\t{}\t{}\t{}",
+        verb,
+        clean_path_str(path),
+        line,
+        col,
+        cwd
+    )
+}
+
+/// Write the exit directory for the shell-integration wrapper. On Unix the
+/// file lives in the shared temp directory, so never follow a symlink that
+/// another user may have planted at that path.
+fn write_last_dir(path: &std::path::Path, contents: &str) {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .and_then(|mut file| file.write_all(contents.as_bytes()));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::write(path, contents.as_bytes());
+    }
 }
 
 fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> io::Result<()> {
@@ -297,4 +346,107 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> 
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use app::NvimAction;
+
+    fn args(list: &[&str]) -> Args {
+        parse_args_from(list.iter().map(|s| s.to_string())).unwrap()
+    }
+
+    #[test]
+    fn parse_args_defaults_to_current_dir_and_no_modes() {
+        let parsed = args(&[]);
+        assert_eq!(parsed.path, std::env::current_dir().unwrap());
+        assert!(!parsed.search && !parsed.grep && !parsed.audio && !parsed.zoxide);
+        assert!(!parsed.pick && !parsed.nvim);
+        assert!(parsed.select.is_none());
+        assert!(parsed.cwd.is_none());
+    }
+
+    #[test]
+    fn parse_args_recognizes_short_and_long_flags() {
+        let parsed = args(&["-s", "--grep", "-f", "--zoxide", "-p", "--nvim"]);
+        assert!(parsed.search && parsed.grep && parsed.audio && parsed.zoxide);
+        assert!(parsed.pick && parsed.nvim);
+    }
+
+    #[test]
+    fn parse_args_takes_select_value() {
+        let parsed = args(&["--select", "notes.txt"]);
+        assert_eq!(parsed.select.as_deref(), Some("notes.txt"));
+    }
+
+    #[test]
+    fn parse_args_keeps_noncanonicalizable_cwd_verbatim() {
+        let parsed = args(&["--cwd", "definitely-not-a-real-dir-xyz"]);
+        assert_eq!(
+            parsed.cwd,
+            Some(PathBuf::from("definitely-not-a-real-dir-xyz"))
+        );
+    }
+
+    #[test]
+    fn parse_args_file_path_selects_file_in_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pick-me.txt");
+        std::fs::write(&file, "x").unwrap();
+
+        let parsed = args(&[file.to_str().unwrap()]);
+        assert_eq!(parsed.path, dir.path().canonicalize().unwrap());
+        assert_eq!(parsed.select.as_deref(), Some("pick-me.txt"));
+    }
+
+    #[test]
+    fn parse_args_explicit_select_wins_over_file_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+
+        let parsed = args(&["--select", "b.txt", file.to_str().unwrap()]);
+        assert_eq!(parsed.select.as_deref(), Some("b.txt"));
+    }
+
+    #[test]
+    fn nvim_output_is_tab_separated_with_position() {
+        let action = NvimAction::Edit(PathBuf::from("a.rs"), Some((12, 3)));
+        assert_eq!(
+            format_nvim_output(&action, "/work"),
+            "edit\ta.rs\t12\t3\t/work"
+        );
+    }
+
+    #[test]
+    fn nvim_output_leaves_position_fields_empty_without_position() {
+        let action = NvimAction::Tab(PathBuf::from("b.rs"), None);
+        assert_eq!(format_nvim_output(&action, "/w"), "tabedit\tb.rs\t\t\t/w");
+    }
+
+    #[test]
+    fn nvim_output_survives_colons_in_paths() {
+        // The old colon-separated format was ambiguous for exactly this input.
+        let action = NvimAction::Split(PathBuf::from("take:2022-01-01:final.wav"), Some((1, 1)));
+        let line = format_nvim_output(&action, "/w");
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(
+            fields,
+            ["split", "take:2022-01-01:final.wav", "1", "1", "/w"]
+        );
+    }
+
+    #[test]
+    fn nvim_output_verbs_match_documented_format() {
+        let path = PathBuf::from("x");
+        for (action, verb) in [
+            (NvimAction::Edit(path.clone(), None), "edit"),
+            (NvimAction::Split(path.clone(), None), "split"),
+            (NvimAction::Vsplit(path.clone(), None), "vsplit"),
+            (NvimAction::Tab(path.clone(), None), "tabedit"),
+        ] {
+            assert!(format_nvim_output(&action, "/w").starts_with(&format!("{}\t", verb)));
+        }
+    }
 }

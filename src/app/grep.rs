@@ -2,7 +2,6 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::process::Command;
 
 use crossterm::execute;
 use crossterm::terminal::{Clear, ClearType};
@@ -401,16 +400,17 @@ impl App {
             strip_windows_prefix(&path.to_string_lossy())
         };
 
-        // Open in neovim at specific line with work_dir as working directory
-        // Use --cmd to set directory before file loads (important for LSP)
+        // Open in the configured editor with work_dir as working directory.
+        // Vim-family editors get --cmd (set directory before the file loads,
+        // important for LSP) and a +line jump; others just get the path.
         let work_dir_str = strip_windows_prefix(&self.work_dir.to_string_lossy());
-        let status = Command::new("nvim")
-            .arg("--cmd")
-            .arg(format!("cd {}", work_dir_str))
-            .arg(format!("+{}", line))
-            .arg(&path_str)
-            .current_dir(&self.work_dir)
-            .status();
+        let mut cmd = Self::command_from(&self.editor_cmd);
+        if self.editor_is_vim() {
+            cmd.arg("--cmd")
+                .arg(format!("cd {}", work_dir_str))
+                .arg(format!("+{}", line));
+        }
+        let status = cmd.arg(&path_str).current_dir(&self.work_dir).status();
 
         // In pick mode, quit after editor closes
         if self.pick_mode {

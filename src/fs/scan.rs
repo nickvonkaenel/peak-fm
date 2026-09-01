@@ -67,7 +67,6 @@ pub fn read_dir_filtered(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry
             id: EntryId::new(),
             name,
             kind,
-            path,
             size: Some(metadata.len()),
             modified: metadata.modified().ok(),
             mode: get_mode(&metadata),

@@ -693,7 +693,6 @@ pub(super) fn render_confirm(frame: &mut Frame, area: Rect, action: &ConfirmActi
             " Empty Trash ",
             "All items in trash will be permanently deleted.\n\nThis action cannot be undone.",
         ),
-        _ => (" Confirm ", "Are you sure?"),
     };
 
     // Calculate popup dimensions

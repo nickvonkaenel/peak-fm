@@ -7,7 +7,6 @@ pub mod highlight;
 pub mod image;
 pub mod operations;
 pub mod pane;
-pub mod player;
 pub mod preview;
 pub mod search;
 pub mod sort;

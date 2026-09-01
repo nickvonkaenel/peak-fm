@@ -192,13 +192,6 @@ fn handle_confirm(app: &mut App, key: KeyEvent, action: ConfirmAction) -> io::Re
         KeyCode::Char('y') | KeyCode::Char('Y') => {
             app.mode = Mode::Normal;
             match action {
-                ConfirmAction::Sync => {
-                    app.remove_empty_lines();
-                    let _ = app.sync();
-                }
-                ConfirmAction::Quit => {
-                    app.should_quit = true;
-                }
                 ConfirmAction::EmptyTrash => {
                     match fs::empty_trash() {
                         Ok(count) => {

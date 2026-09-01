@@ -149,7 +149,7 @@ Settings are persisted in `~/.config/peak-fm/settings` (Unix) or `%LOCALAPPDATA%
 
 ### Audio File Handling
 
-Audio files are detected by extension in `src/core/preview.rs::is_audio_file()`. Each canonical scan root gets a hashed SQLite index beneath the platform config directory's `peak-fm/audio` folder. Waveforms are cached separately beneath `.cache/peak-fm/waveforms`, keyed by BLAKE3 hash for integrity.
+Audio files are detected by extension in `src/core/preview.rs::is_audio_file()`. Each canonical scan root gets a hashed SQLite index beneath the platform cache directory's `peak-fm/audio` folder (`%LOCALAPPDATA%` on Windows, `~/.cache` on Linux). Waveforms are cached separately beneath `.cache/peak-fm/waveforms`, keyed by BLAKE3 hash for integrity.
 
 ### Platform-Specific Code
 
@@ -178,6 +178,8 @@ Windows-specific code uses `#[cfg(target_os = "windows")]`. Common differences:
 - Config: `~/.config/peak-fm/settings` (Unix), `%LOCALAPPDATA%\peak-fm\settings` (Windows)
 - Trash: `~/.local/share/peak-fm/trash` (Unix), `%LOCALAPPDATA%\peak-fm\trash` (Windows)
 - Personal themes: `~/.config/peak-fm/themes` (Unix), `%LOCALAPPDATA%\peak-fm\themes` (Windows)
-- Audio indexes: platform config directory under `peak-fm/audio/`
+- Audio indexes: platform cache directory under `peak-fm/audio/`
 - Waveform cache: `~/.cache/peak-fm/waveforms`
 - Last dir: `$TMPDIR/peak-fm-lastdir` (Unix), `%TEMP%\peak-fm-lastdir` (Windows)
+
+External tool commands (editor, CSV viewer, Git TUI) are configurable via the `editor`, `csv_viewer`, and `git_tui` settings; resolution lives in `src/config.rs` (`editor_command()` and friends) and the resolved command lines are stored on `App` (`editor_cmd`, `csv_cmd`, `git_tui_cmd`).

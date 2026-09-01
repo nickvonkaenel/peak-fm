@@ -203,17 +203,6 @@ pub struct HighlightedLine {
 }
 
 impl HighlightedLine {
-    /// Convert to a ratatui Line without truncation (for wrapping)
-    #[allow(dead_code)]
-    pub fn to_line_full(&self) -> Line<'static> {
-        let spans: Vec<Span> = self
-            .spans
-            .iter()
-            .map(|(text, style)| Span::styled(text.clone(), *style))
-            .collect();
-        Line::from(spans)
-    }
-
     /// Convert to a ratatui Line, truncating to fit width
     pub fn to_line(&self, max_width: usize) -> Line<'static> {
         let mut result_spans = Vec::new();
@@ -304,12 +293,6 @@ impl Highlighter {
         let syntax_name = syntax.map(|s| s.name.clone());
 
         Self { syntax_name }
-    }
-
-    /// Check if highlighting is available for this file
-    #[allow(dead_code)]
-    pub fn is_available(&self) -> bool {
-        self.syntax_name.is_some()
     }
 
     /// Highlight lines of text

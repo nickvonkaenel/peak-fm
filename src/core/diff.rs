@@ -24,35 +24,6 @@ pub enum FsOperation {
     },
 }
 
-impl FsOperation {
-    #[allow(dead_code)]
-    pub fn description(&self) -> String {
-        match self {
-            FsOperation::Create { path, is_dir } => {
-                let kind = if *is_dir { "dir" } else { "file" };
-                format!("Create {}: {}", kind, path.display())
-            }
-            FsOperation::Delete { path } => {
-                format!("Delete: {}", path.display())
-            }
-            FsOperation::Rename { from, to } => {
-                format!(
-                    "Rename: {} -> {}",
-                    from.file_name().unwrap_or_default().to_string_lossy(),
-                    to.file_name().unwrap_or_default().to_string_lossy()
-                )
-            }
-            FsOperation::Copy { from, to, .. } => {
-                format!(
-                    "Copy: {} -> {}",
-                    from.file_name().unwrap_or_default().to_string_lossy(),
-                    to.file_name().unwrap_or_default().to_string_lossy()
-                )
-            }
-        }
-    }
-}
-
 pub fn compute_diff(buffer: &Buffer) -> Vec<FsOperation> {
     let mut ops = Vec::new();
 

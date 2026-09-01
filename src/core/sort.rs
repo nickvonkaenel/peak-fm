@@ -13,19 +13,6 @@ pub enum DisplayInfo {
     Extension,
 }
 
-impl DisplayInfo {
-    #[allow(dead_code)]
-    pub fn display_name(&self) -> &'static str {
-        match self {
-            DisplayInfo::None => "None",
-            DisplayInfo::DateModified => "Date Modified",
-            DisplayInfo::Size => "Size",
-            DisplayInfo::Mode => "Mode",
-            DisplayInfo::Extension => "Extension",
-        }
-    }
-}
-
 /// Sort option for directory entries
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SortOption {
@@ -52,21 +39,6 @@ impl SortOption {
             SortOption::SizeAsc => "Size (Smallest)",
             SortOption::Extension => "Extension (A-Z)",
             SortOption::ExtensionDesc => "Extension (Z-A)",
-        }
-    }
-
-    /// Get the key hint for the sort option
-    #[allow(dead_code)]
-    pub fn key_hint(&self) -> &'static str {
-        match self {
-            SortOption::Name => "n",
-            SortOption::NameDesc => "N",
-            SortOption::DateModified => "d",
-            SortOption::DateModifiedAsc => "D",
-            SortOption::Size => "s",
-            SortOption::SizeAsc => "S",
-            SortOption::Extension => "e",
-            SortOption::ExtensionDesc => "E",
         }
     }
 
@@ -173,7 +145,6 @@ fn compare_extension(a_name: &str, b_name: &str) -> Ordering {
 mod tests {
     use super::*;
     use crate::core::entry::{EntryId, EntryKind};
-    use std::path::PathBuf;
     use std::time::{Duration, UNIX_EPOCH};
 
     fn entry(name: &str, dir: bool, size: u64, modified_secs: u64) -> Entry {
@@ -185,7 +156,6 @@ mod tests {
             } else {
                 EntryKind::File
             },
-            path: PathBuf::from(name),
             size: Some(size),
             modified: Some(UNIX_EPOCH + Duration::from_secs(modified_secs)),
             mode: None,

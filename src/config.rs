@@ -32,6 +32,49 @@ pub struct Config {
     pub audio_skip_silence: bool,
     pub audio_volume: f32,
     pub audio_analyzer_gradient: bool,
+    /// External editor command line. `None` falls back to `$VISUAL`, then
+    /// `$EDITOR`, then `nvim`.
+    pub editor: Option<String>,
+    /// CSV viewer command line. `None` falls back to `csvlens --ignore-case`.
+    pub csv_viewer: Option<String>,
+    /// Git TUI command line. `None` falls back to `lazygit`.
+    pub git_tui: Option<String>,
+}
+
+/// Split a configured command line into program + arguments. Double- or
+/// single-quoted segments keep their whitespace; quote characters themselves
+/// are dropped. Backslash is NOT an escape character, so Windows paths pass
+/// through unchanged.
+pub fn split_command_line(input: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+
+    for c in input.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => current.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                in_token = true;
+            }
+            None if c.is_whitespace() => {
+                if in_token {
+                    parts.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            None => {
+                current.push(c);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        parts.push(current);
+    }
+    parts
 }
 
 impl Default for Config {
@@ -53,6 +96,9 @@ impl Default for Config {
             audio_skip_silence: false,
             audio_volume: 1.0,
             audio_analyzer_gradient: false,
+            editor: None,
+            csv_viewer: None,
+            git_tui: None,
         }
     }
 }
@@ -116,16 +162,62 @@ impl Config {
             return (Self::default(), Vec::new());
         };
 
-        let contents = fs::read_to_string(&path).or_else(|_| {
-            Self::legacy_config_path()
-                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
-                .and_then(fs::read_to_string)
-        });
-        let Ok(contents) = contents else {
+        let loaded = match fs::read_to_string(&path) {
+            Ok(contents) => Some((contents, false)),
+            Err(_) => Self::legacy_config_path()
+                .and_then(|legacy| fs::read_to_string(legacy).ok())
+                .map(|contents| (contents, true)),
+        };
+        let Some((contents, from_legacy)) = loaded else {
             return (Self::default(), Vec::new());
         };
 
-        Self::parse(&contents)
+        let (config, warnings) = Self::parse(&contents);
+        if from_legacy {
+            // Migrate to the new location immediately so the legacy fallback
+            // only ever runs once per machine (and can be removed at 1.0).
+            let _ = config.save_checked();
+        }
+        (config, warnings)
+    }
+
+    /// Resolved editor command line: the `editor` setting, else `$VISUAL`,
+    /// else `$EDITOR`, else `nvim`.
+    pub fn editor_command(&self) -> Vec<String> {
+        if let Some(parts) = self.editor.as_deref().map(split_command_line) {
+            if !parts.is_empty() {
+                return parts;
+            }
+        }
+        for var in ["VISUAL", "EDITOR"] {
+            if let Ok(value) = std::env::var(var) {
+                let parts = split_command_line(&value);
+                if !parts.is_empty() {
+                    return parts;
+                }
+            }
+        }
+        vec!["nvim".to_string()]
+    }
+
+    /// Resolved CSV viewer command line.
+    pub fn csv_viewer_command(&self) -> Vec<String> {
+        if let Some(parts) = self.csv_viewer.as_deref().map(split_command_line) {
+            if !parts.is_empty() {
+                return parts;
+            }
+        }
+        vec!["csvlens".to_string(), "--ignore-case".to_string()]
+    }
+
+    /// Resolved Git TUI command line.
+    pub fn git_tui_command(&self) -> Vec<String> {
+        if let Some(parts) = self.git_tui.as_deref().map(split_command_line) {
+            if !parts.is_empty() {
+                return parts;
+            }
+        }
+        vec!["lazygit".to_string()]
     }
 
     /// Parse settings from the file contents. Pure (no I/O) so it can be
@@ -228,6 +320,12 @@ impl Config {
                 if let Some(v) = parse_bool(value, "audio_analyzer_gradient", &mut warnings) {
                     config.audio_analyzer_gradient = v;
                 }
+            } else if let Some(value) = line.strip_prefix("editor=") {
+                config.editor = (!value.is_empty()).then(|| value.to_string());
+            } else if let Some(value) = line.strip_prefix("csv_viewer=") {
+                config.csv_viewer = (!value.is_empty()).then(|| value.to_string());
+            } else if let Some(value) = line.strip_prefix("git_tui=") {
+                config.git_tui = (!value.is_empty()).then(|| value.to_string());
             } else if let Some(value) = line.strip_prefix("dir_sort:") {
                 // Format: dir_sort:<path>=<sort_option>
                 if let Some((path_str, sort_str)) = value.split_once('=') {
@@ -272,6 +370,18 @@ impl Config {
             self.audio_volume,
             self.audio_analyzer_gradient,
         );
+
+        // Tool overrides are only written when set, so the defaults (and
+        // their env-var fallbacks) stay live for everyone else.
+        for (key, value) in [
+            ("editor", &self.editor),
+            ("csv_viewer", &self.csv_viewer),
+            ("git_tui", &self.git_tui),
+        ] {
+            if let Some(value) = value {
+                contents.push_str(&format!("{}={}\n", key, value));
+            }
+        }
 
         // Append directory sort cache.
         for (path, sort) in &self.dir_sort_cache {
@@ -399,6 +509,70 @@ mod tests {
     fn newer_version_warns() {
         let (_cfg, warnings) = Config::parse(&format!("version={}\n", CONFIG_VERSION + 1));
         assert!(warnings.iter().any(|w| w.contains("newer version")));
+    }
+
+    #[test]
+    fn split_command_line_handles_plain_and_quoted_tokens() {
+        assert_eq!(
+            split_command_line("csvlens --ignore-case"),
+            vec!["csvlens", "--ignore-case"]
+        );
+        assert_eq!(
+            split_command_line(r#""C:\Program Files\Editor\ed.exe" -w"#),
+            vec![r"C:\Program Files\Editor\ed.exe", "-w"]
+        );
+        assert_eq!(
+            split_command_line("'/opt/my editor/bin/ed' --flag 'a b'"),
+            vec!["/opt/my editor/bin/ed", "--flag", "a b"]
+        );
+        assert_eq!(split_command_line("   "), Vec::<String>::new());
+        // Unterminated quote: rest of the string becomes one token.
+        assert_eq!(split_command_line("ed \"a b"), vec!["ed", "a b"]);
+        // Adjacent quoted/unquoted text stays one token; empty quotes make
+        // an empty token only when standalone.
+        assert_eq!(split_command_line("pre\"mid\"post"), vec!["premidpost"]);
+        assert_eq!(split_command_line("\"\""), vec![""]);
+    }
+
+    #[test]
+    fn tool_settings_roundtrip_and_default_to_none() {
+        let cfg = Config {
+            editor: Some("hx".to_string()),
+            csv_viewer: Some("visidata --plain".to_string()),
+            ..Config::default()
+        };
+        let (parsed, warnings) = Config::parse(&cfg.serialize());
+        assert!(warnings.is_empty(), "unexpected warnings: {:?}", warnings);
+        assert_eq!(parsed.editor.as_deref(), Some("hx"));
+        assert_eq!(parsed.csv_viewer.as_deref(), Some("visidata --plain"));
+        assert_eq!(parsed.git_tui, None);
+
+        // Unset tools are not serialized at all.
+        assert!(!Config::default().serialize().contains("editor="));
+    }
+
+    #[test]
+    fn empty_tool_value_means_unset() {
+        let (cfg, warnings) = Config::parse("editor=\ngit_tui=gitui\n");
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.editor, None);
+        assert_eq!(cfg.git_tui.as_deref(), Some("gitui"));
+        assert_eq!(cfg.git_tui_command(), vec!["gitui"]);
+    }
+
+    #[test]
+    fn configured_tools_override_defaults() {
+        let cfg = Config {
+            editor: Some("\"my ed\" --fast".to_string()),
+            git_tui: Some("gitui".to_string()),
+            ..Config::default()
+        };
+        assert_eq!(cfg.editor_command(), vec!["my ed", "--fast"]);
+        assert_eq!(cfg.git_tui_command(), vec!["gitui"]);
+        assert_eq!(
+            Config::default().csv_viewer_command(),
+            vec!["csvlens", "--ignore-case"]
+        );
     }
 
     #[test]

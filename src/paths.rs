@@ -8,7 +8,6 @@ pub const LEGACY_APP_DIR_NAME: &str = "fm";
 pub const SETTINGS_FILE_NAME: &str = "settings";
 pub const THEMES_DIR_NAME: &str = "themes";
 pub const LAST_DIR_FILE_NAME: &str = "peak-fm-lastdir";
-pub const FFMPEG_EDIT_FILE_NAME: &str = "peak-fm-ffmpeg.yaml";
 pub const TRASH_INDEX_FILE_NAME: &str = ".peak-fm-origins.json";
 pub const TRASH_LOCK_FILE_NAME: &str = ".peak-fm-origins.lock";
 pub const IGNORE_FILE_NAME: &str = ".pkignore";
@@ -28,4 +27,10 @@ pub fn config_dir() -> Option<PathBuf> {
 
 pub fn themes_dir() -> Option<PathBuf> {
     config_dir().map(|path| path.join(THEMES_DIR_NAME))
+}
+
+/// Scratch file for the FFmpeg editor, unique per process so concurrent
+/// instances don't overwrite each other's recipe.
+pub fn ffmpeg_edit_file() -> PathBuf {
+    std::env::temp_dir().join(format!("peak-fm-ffmpeg-{}.yaml", std::process::id()))
 }

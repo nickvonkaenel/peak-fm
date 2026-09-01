@@ -163,15 +163,19 @@ impl Metadata {
             ]);
 
             if chunk_id == b"bext" {
-                // The BWF description is the first 256 bytes of the bext chunk.
-                let mut bext_data = vec![0u8; chunk_size as usize];
-                file.read_exact(&mut bext_data).map_err(|e| e.to_string())?;
-                let Some(description_data) = bext_data.get(..256) else {
+                // The BWF description is the first 256 bytes of the bext
+                // chunk. Read only those; chunk_size comes straight from the
+                // file header, so a hostile WAV could otherwise request a
+                // multi-gigabyte allocation.
+                if chunk_size < 256 {
                     return Ok(None);
-                };
+                }
+                let mut description_data = [0u8; 256];
+                file.read_exact(&mut description_data)
+                    .map_err(|e| e.to_string())?;
 
                 let description = Self::sanitize_string(
-                    String::from_utf8_lossy(description_data).trim_end_matches('\0'),
+                    String::from_utf8_lossy(&description_data).trim_end_matches('\0'),
                 );
 
                 return Ok(if description.is_empty() {

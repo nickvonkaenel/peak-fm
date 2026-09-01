@@ -2,7 +2,7 @@
 //!
 //! Provides functionality to list available drives/volumes when at the filesystem root.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::core::{Entry, EntryId, EntryKind};
 
@@ -36,7 +36,6 @@ fn enumerate_volumes() -> Vec<Entry> {
         id: EntryId::new(),
         name: "/".to_string(),
         kind: EntryKind::Directory,
-        path: PathBuf::from("/"),
         size: None,
         modified: None,
         mode: None,
@@ -62,7 +61,6 @@ fn enumerate_volumes() -> Vec<Entry> {
                     id: EntryId::new(),
                     name,
                     kind: EntryKind::Directory,
-                    path,
                     size: None,
                     modified: None,
                     mode: None,
@@ -84,7 +82,6 @@ fn enumerate_volumes() -> Vec<Entry> {
         id: EntryId::new(),
         name: "/".to_string(),
         kind: EntryKind::Directory,
-        path: PathBuf::from("/"),
         size: None,
         modified: None,
         mode: None,
@@ -95,7 +92,6 @@ fn enumerate_volumes() -> Vec<Entry> {
         id: EntryId::new(),
         name: "/home".to_string(),
         kind: EntryKind::Directory,
-        path: PathBuf::from("/home"),
         size: None,
         modified: None,
         mode: None,
@@ -111,7 +107,6 @@ fn enumerate_volumes() -> Vec<Entry> {
                     id: EntryId::new(),
                     name,
                     kind: EntryKind::Directory,
-                    path,
                     size: None,
                     modified: None,
                     mode: None,
@@ -122,7 +117,7 @@ fn enumerate_volumes() -> Vec<Entry> {
 
     // Check /media/$USER for user-mounted media
     if let Ok(user) = std::env::var("USER") {
-        let media_path = PathBuf::from("/media").join(&user);
+        let media_path = std::path::PathBuf::from("/media").join(&user);
         if let Ok(entries) = std::fs::read_dir(&media_path) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -132,7 +127,6 @@ fn enumerate_volumes() -> Vec<Entry> {
                         id: EntryId::new(),
                         name,
                         kind: EntryKind::Directory,
-                        path,
                         size: None,
                         modified: None,
                         mode: None,
@@ -154,7 +148,7 @@ fn enumerate_volumes() -> Vec<Entry> {
     for letter in b'A'..=b'Z' {
         let drive_letter = letter as char;
         let drive_path = format!("{}:\\", drive_letter);
-        let path = PathBuf::from(&drive_path);
+        let path = std::path::PathBuf::from(&drive_path);
 
         if path.exists() {
             // Use full path with backslash as name - "C:" alone refers to
@@ -163,7 +157,6 @@ fn enumerate_volumes() -> Vec<Entry> {
                 id: EntryId::new(),
                 name: drive_path.clone(),
                 kind: EntryKind::Directory,
-                path,
                 size: None,
                 modified: None,
                 mode: None,
