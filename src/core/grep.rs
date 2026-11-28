@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -39,7 +39,7 @@ impl GrepEncoding {
 // line starts incrementally on the search worker, away from the UI thread.
 struct MatchFile {
     path: PathBuf,
-    encoding: GrepEncoding,
+    encoding: Option<GrepEncoding>,
     reader: Option<BufReader<File>>,
     line: usize,
     offset: u64,
@@ -47,34 +47,52 @@ struct MatchFile {
 
 impl MatchFile {
     fn open(root: &Path, path: &Path) -> Self {
-        let mut reader = File::open(root.join(path)).ok().map(BufReader::new);
-        let encoding = match reader.as_mut().and_then(|r| r.fill_buf().ok()) {
-            Some([0xff, 0xfe, ..]) => GrepEncoding::Utf16Le,
-            Some([0xfe, 0xff, ..]) => GrepEncoding::Utf16Be,
-            Some([0xef, 0xbb, 0xbf, ..]) => GrepEncoding::Utf8Bom,
-            _ => GrepEncoding::Utf8,
+        let detected = File::open(root.join(path)).and_then(Self::detect);
+        let (encoding, reader) = match detected {
+            Ok((encoding, reader)) => (Some(encoding), reader),
+            Err(_) => (None, None),
         };
-        if encoding.newline().len() == 2 {
-            reader.as_mut().unwrap().consume(2);
-        } else {
-            reader = None;
-        }
         Self {
             path: path.to_owned(),
             encoding,
             reader,
             line: 1,
-            offset: encoding.bom_len(),
+            offset: encoding.map_or(0, GrepEncoding::bom_len),
         }
     }
 
+    fn detect(mut file: File) -> io::Result<(GrepEncoding, Option<BufReader<File>>)> {
+        let mut bom = [0; 3];
+        let encoding = match file.read_exact(&mut bom) {
+            Ok(()) => match bom {
+                [0xff, 0xfe, _] => GrepEncoding::Utf16Le,
+                [0xfe, 0xff, _] => GrepEncoding::Utf16Be,
+                [0xef, 0xbb, 0xbf] => GrepEncoding::Utf8Bom,
+                _ => GrepEncoding::Utf8,
+            },
+            // A file shorter than the probe can only yield a plain UTF-8 match.
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => GrepEncoding::Utf8,
+            Err(error) => return Err(error),
+        };
+        let reader = if encoding.newline().len() == 2 {
+            file.seek(SeekFrom::Start(encoding.bom_len()))?;
+            Some(BufReader::new(file))
+        } else {
+            None
+        };
+        Ok((encoding, reader))
+    }
+
     fn locate(&mut self, result: &mut GrepMatch, process: &Mutex<Process>) -> io::Result<()> {
-        result.encoding = self.encoding;
+        let encoding = self
+            .encoding
+            .ok_or_else(|| io::Error::other("could not read the match file encoding"))?;
+        result.encoding = encoding;
         let Some(reader) = &mut self.reader else {
-            result.byte_offset = result.byte_offset.saturating_add(self.encoding.bom_len());
+            result.byte_offset = result.byte_offset.saturating_add(encoding.bom_len());
             return Ok(());
         };
-        let newline = self.encoding.newline();
+        let newline = encoding.newline();
         while self.line < result.line_num {
             if process.lock().unwrap().cancelled {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -486,7 +504,7 @@ fn run_ripgrep(
                     if err.kind() == io::ErrorKind::Interrupted {
                         break;
                     }
-                    // Keep the search result if the file was shortened during search.
+                    // Keep the match even if the source offset could not be determined.
                     result.byte_offset = u64::MAX;
                 }
                 if tx.send(Ok(result)).is_err() {
