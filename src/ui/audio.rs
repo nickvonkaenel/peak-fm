@@ -694,12 +694,34 @@ fn render_info_stacked(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+/// Map a dot column to its source buckets. Repeat buckets when zoomed in.
+fn dot_buckets(dot: usize, dots: usize, buckets: usize) -> std::ops::Range<usize> {
+    let start = dot * buckets / dots;
+    let end = ((dot + 1) * buckets / dots).max(start + 1);
+    start..end
+}
+
+/// Braille dots 7 and 8 sit below the two three-dot columns.
+fn braille_bar(left: f32, right: f32, row: usize, rows: usize) -> char {
+    const LEFT: [u8; 5] = [0, 0x40, 0x44, 0x46, 0x47];
+    const RIGHT: [u8; 5] = [0, 0x80, 0xa0, 0xb0, 0xb8];
+    let height = |value: f32| {
+        let dots = (value.clamp(0.0, 1.0) * (4 * rows) as f32).round() as usize;
+        dots.saturating_sub(4 * row).min(4)
+    };
+    let bits = LEFT[height(left)] | RIGHT[height(right)];
+    if bits == 0 {
+        ' '
+    } else {
+        char::from_u32(0x2800 + u32::from(bits)).unwrap()
+    }
+}
+
 /// Render waveform FSF-style: rectified, bottom-up, red/cyan, with title bar
 /// If show_analyzer is true and width allows, embeds analyzer on the right 1/3
 fn render_waveform_fsf(frame: &mut Frame, area: Rect, app: &App, show_analyzer: bool) {
     use std::time::Duration;
 
-    const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     const MIN_WIDTH_FOR_ANALYZER: u16 = 90; // Minimum width to show embedded analyzer
 
     let state = match &app.audio_state {
@@ -826,22 +848,21 @@ fn render_waveform_fsf(frame: &mut Frame, area: Rect, app: &App, show_analyzer: 
             let total_peaks = waveform.peaks.len();
             let rows_count = inner.height.max(1) as usize;
 
-            // Expected total peaks is 400, calculate completion ratio
-            const EXPECTED_PEAKS: usize = 400;
-            let completion_ratio = total_peaks as f32 / EXPECTED_PEAKS as f32;
-            let filled_width = (available_width as f32 * completion_ratio) as usize;
-
-            // Determine max peak for normalization
             let max_peak = if state.normalize_waveform {
-                let mut max = f32::MIN;
-                for &(min, max_val) in &waveform.peaks {
-                    let val = max_val.abs().max(min.abs());
-                    max = max.max(val);
-                }
-                max.max(0.001)
+                waveform.get_max_peak().max(0.001)
             } else {
                 1.0
             };
+            let dots = 2 * available_width;
+            let amplitudes: Vec<_> = (0..dots)
+                .map(|dot| {
+                    let peak = waveform.peaks[dot_buckets(dot, dots, total_peaks)]
+                        .iter()
+                        .map(|(min, max)| min.abs().max(max.abs()))
+                        .fold(0.0, f32::max);
+                    (peak / max_peak).sqrt()
+                })
+                .collect();
 
             // Calculate current playback position
             let current_pos = if state.is_playing() || state.is_paused() {
@@ -857,45 +878,9 @@ fn render_waveform_fsf(frame: &mut Frame, area: Rect, app: &App, show_analyzer: 
             for row in (0..rows_count).rev() {
                 let mut chars = Vec::new();
 
-                for i in 0..available_width {
-                    // Only render up to filled width
-                    if i >= filled_width {
-                        chars.push(Span::styled(" ".to_string(), Style::default()));
-                        continue;
-                    }
-
-                    // Map display position to peak index
-                    let peak_idx = (i * total_peaks)
-                        .checked_div(filled_width)
-                        .unwrap_or_default();
-
-                    if peak_idx >= total_peaks {
-                        chars.push(Span::styled(" ".to_string(), Style::default()));
-                        continue;
-                    }
-
-                    let (min, max) = waveform.peaks[peak_idx];
-
-                    // Use absolute value (rectified)
-                    let value = max.abs().max(min.abs());
-
-                    // Scale to [0, 1] range
-                    let normalized_value = value / max_peak;
-
-                    // Apply square root scaling for better visual distribution
-                    let scaled_value = normalized_value.sqrt();
-
-                    // Calculate height in eighths - filling from BOTTOM (row 0) to TOP
-                    let total_eighths = (scaled_value * (rows_count * 8) as f32) as i32;
-                    let row_eighths = row as i32 * 8;
-
-                    let char_idx = if total_eighths >= row_eighths + 8 {
-                        8 // Fully filled
-                    } else if total_eighths > row_eighths {
-                        (total_eighths - row_eighths).clamp(0, 8) as usize
-                    } else {
-                        0 // Empty
-                    };
+                for (i, pair) in amplitudes.chunks_exact(2).enumerate() {
+                    let glyph = braille_bar(pair[0], pair[1], row, rows_count);
+                    let scaled_value = pair[0].max(pair[1]);
 
                     // Color logic
                     let color = if state.analyzer_gradient {
@@ -925,10 +910,7 @@ fn render_waveform_fsf(frame: &mut Frame, area: Rect, app: &App, show_analyzer: 
                         }
                     };
 
-                    chars.push(Span::styled(
-                        BLOCKS[char_idx].to_string(),
-                        Style::default().fg(color),
-                    ));
+                    chars.push(Span::styled(glyph.to_string(), Style::default().fg(color)));
                 }
 
                 // If analyzer is embedded, add separator and analyzer visualization
@@ -1078,8 +1060,6 @@ fn build_analyzer_row(
     width: usize,
     is_bottom_row: bool,
 ) -> Vec<Span<'static>> {
-    const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-
     let mut spans = Vec::new();
 
     if let Some(frame_data) = &state.current_analyzer_frame {
@@ -1090,7 +1070,14 @@ fn build_analyzer_row(
             let max_freq = 20000.0_f32;
             let num_bands = bands.len();
 
-            let freq_ratio_per_band = (max_freq / min_freq).powf(1.0 / num_bands as f32);
+            // The analyzer already supplies logarithmically spaced bands.
+            let dots = 2 * width;
+            let magnitude_at = |dot| {
+                bands[dot_buckets(dot, dots, num_bands)]
+                    .iter()
+                    .copied()
+                    .fold(0.0, f32::max)
+            };
 
             // Determine visibility based on width (lowered thresholds)
             let max_priority = if width >= 80 {
@@ -1176,42 +1163,20 @@ fn build_analyzer_row(
             }
 
             for col in 0..width {
-                // Calculate the frequency this column represents (logarithmic)
                 let col_freq_ratio = col as f32 / width as f32;
-                let col_freq = min_freq * (max_freq / min_freq).powf(col_freq_ratio);
-
-                // Find which band this frequency belongs to
-                let band_idx_float = (col_freq / min_freq).ln() / freq_ratio_per_band.ln();
-                let band_idx = band_idx_float.floor() as usize;
-
-                // Get magnitude for this band
-                let magnitude = if band_idx < bands.len() {
-                    bands[band_idx]
-                } else {
-                    0.0
-                };
-
-                // Calculate height in eighths
-                let total_eighths = (magnitude * (rows_count * 8) as f32) as i32;
-                let row_eighths = row as i32 * 8;
-
-                let char_idx = if total_eighths >= row_eighths + 8 {
-                    8 // Fully filled
-                } else if total_eighths > row_eighths {
-                    (total_eighths - row_eighths).clamp(0, 8) as usize
-                } else {
-                    0 // Empty
-                };
+                let left = magnitude_at(2 * col);
+                let right = magnitude_at(2 * col + 1);
+                let glyph = braille_bar(left, right, row, rows_count);
 
                 // Determine display character: priority order:
                 // 1. Analyzer bars if magnitude > 0
                 // 2. Labels on bottom row if present
                 // 3. Frequency lines if at frequency position and no magnitude
                 // 4. Empty space
-                let (display_char, color) = if char_idx == 0 && label_chars[col].is_some() {
+                let (display_char, color) = if glyph == ' ' && label_chars[col].is_some() {
                     // No magnitude here, show label
                     (label_chars[col].unwrap().to_string(), Color::DarkGray)
-                } else if char_idx == 0 && freq_line_cols[col] > 0 {
+                } else if glyph == ' ' && freq_line_cols[col] > 0 {
                     // No magnitude, no label, but at frequency position - show line
                     let line_color = if freq_line_cols[col] == 2 {
                         Color::Rgb(70, 70, 70) // Brighter line for 100, 1k, 10k
@@ -1219,16 +1184,16 @@ fn build_analyzer_row(
                         Color::Rgb(40, 40, 40) // Dim line for others
                     };
                     ("│".to_string(), line_color)
-                } else if char_idx > 0 {
+                } else if glyph != ' ' {
                     // Show analyzer block with color
                     (
-                        BLOCKS[char_idx].to_string(),
-                        analyzer_color(col_freq_ratio, magnitude, state.analyzer_gradient),
+                        glyph.to_string(),
+                        analyzer_color(col_freq_ratio, left.max(right), state.analyzer_gradient),
                     )
                 } else {
                     // Empty space
                     (
-                        BLOCKS[0].to_string(),
+                        " ".to_string(),
                         analyzer_color(col_freq_ratio, 0.0, state.analyzer_gradient),
                     )
                 };
@@ -1446,4 +1411,26 @@ fn format_time_precise(duration: std::time::Duration) -> String {
     let secs = total_secs % 60;
     let centis = (duration.subsec_millis() / 10) as u64;
     format!("{:02}:{:02}.{:02}", mins, secs, centis)
+}
+
+#[cfg(test)]
+mod dot_graph_tests {
+    use super::*;
+
+    #[test]
+    fn braille_columns_fill_independently_from_the_bottom() {
+        assert_eq!(braille_bar(0.0, 0.0, 0, 1), ' ');
+        assert_eq!(braille_bar(0.25, 0.0, 0, 1), '⡀');
+        assert_eq!(braille_bar(0.0, 0.25, 0, 1), '⢀');
+        assert_eq!(braille_bar(1.0, 0.5, 0, 2), '⣿');
+        assert_eq!(braille_bar(1.0, 0.5, 1, 2), '⡇');
+    }
+
+    #[test]
+    fn dot_columns_cover_all_buckets_and_repeat_sparse_data() {
+        assert_eq!(dot_buckets(0, 2, 5), 0..2);
+        assert_eq!(dot_buckets(1, 2, 5), 2..5);
+        assert_eq!(dot_buckets(0, 4, 1), 0..1);
+        assert_eq!(dot_buckets(3, 4, 1), 0..1);
+    }
 }
