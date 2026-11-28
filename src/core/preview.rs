@@ -88,6 +88,15 @@ impl FilePreview {
             file.seek(SeekFrom::Start(start))?;
             let mut prefix = Vec::new();
             (&mut file).take(offset - start).read_to_end(&mut prefix)?;
+            if offset >= file.metadata()?.len()
+                || prefix.len() as u64 != offset - start
+                || (offset != 0 && prefix.last() != Some(&b'\n'))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "File changed since the search. Run the search again.",
+                ));
+            }
             let mut begin = prefix.len();
             let mut before = 0;
             while begin > 0 && before < max_lines / 4 && before + 1 < target_line {
@@ -286,5 +295,15 @@ mod tests {
         let preview = FilePreview::load_around_line(file.path().to_owned(), 4, 14, 4);
         assert_eq!(preview.first_line_num, 3);
         assert_eq!(line(&preview, 1).trim_end(), "four");
+    }
+
+    #[test]
+    fn grep_context_rejects_offsets_that_no_longer_start_a_line() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"one\ntwo\n").unwrap();
+        for offset in [1, 9, 100] {
+            let preview = FilePreview::load_around_line(file.path().to_owned(), 2, offset, 4);
+            assert!(preview.error.unwrap().contains("File changed"));
+        }
     }
 }

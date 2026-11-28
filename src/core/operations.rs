@@ -6,16 +6,23 @@ use super::{compute_diff, topological_sort, BufferLine, FsOperation};
 
 use super::entry::FileIdentity;
 
-fn source(op: &FsOperation) -> Option<&PathBuf> {
-    match op {
-        FsOperation::Delete { path }
-        | FsOperation::Rename { from: path, .. }
-        | FsOperation::Copy { from: path, .. } => Some(path),
-        FsOperation::Create { .. } => None,
-    }
-}
-
 type SourceOrigins = HashMap<PathBuf, (Option<FileIdentity>, Option<BufferLine>)>;
+
+pub fn check_source(path: &std::path::Path, expected: Option<FileIdentity>) -> std::io::Result<()> {
+    let metadata = path.symlink_metadata().map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("Staged source {}: {error}", path.display()),
+        )
+    })?;
+    if expected.is_some() && FileIdentity::from_metadata(&metadata) != expected {
+        return Err(std::io::Error::other(format!(
+            "Staged source was replaced: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
 
 /// Global store for pending filesystem operations across all directories
 #[derive(Default)]
@@ -44,7 +51,7 @@ impl GlobalOperationStore {
             return;
         }
         let mut origins = HashMap::new();
-        for path in ops.iter().filter_map(source) {
+        for path in ops.iter().filter_map(FsOperation::source) {
             let origin = previous.remove(path).unwrap_or_else(|| {
                 let line = buffer
                     .snapshot
@@ -61,23 +68,24 @@ impl GlobalOperationStore {
         self.operations_by_dir.insert(dir.clone(), ops);
     }
 
-    pub fn check_sources(&self) -> std::io::Result<()> {
+    pub fn checked_source_identities(&self) -> std::io::Result<HashMap<PathBuf, FileIdentity>> {
+        let mut identities = HashMap::new();
         for origins in self.origins.values() {
             for (path, (expected, _)) in origins {
                 if let Some(expected) = expected {
-                    if FileIdentity::from_metadata(&path.symlink_metadata()?) != Some(*expected) {
-                        return Err(std::io::Error::other(format!(
-                            "Staged source was replaced: {}",
-                            path.display()
-                        )));
-                    }
+                    check_source(path, Some(*expected))?;
+                    identities.insert(path.clone(), *expected);
                 }
             }
         }
-        Ok(())
+        Ok(identities)
     }
 
-    pub fn finish_prefix(&mut self, applied: &[FsOperation]) {
+    pub fn finish_prefix(
+        &mut self,
+        applied: &[FsOperation],
+        identities: &HashMap<PathBuf, FileIdentity>,
+    ) {
         let applied: std::collections::HashSet<_> = applied.iter().collect();
         let moved: std::collections::HashSet<_> = applied
             .iter()
@@ -93,8 +101,11 @@ impl GlobalOperationStore {
             });
             if let Some(origins) = self.origins.get_mut(dir) {
                 let remaining: std::collections::HashSet<_> =
-                    ops.iter().filter_map(source).collect();
+                    ops.iter().filter_map(FsOperation::source).collect();
                 origins.retain(|path, _| remaining.contains(path));
+                for (path, (identity, _)) in origins {
+                    *identity = identities.get(path).copied();
+                }
             }
         }
         self.operations_by_dir.retain(|_, ops| !ops.is_empty());

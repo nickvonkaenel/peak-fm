@@ -9,12 +9,16 @@ use ignore::{WalkBuilder, WalkState};
 
 use crate::core::search::SearchEntry;
 use crate::core::{Entry, EntryId, EntryKind};
-use crate::paths::{IGNORE_FILE_NAME, TRASH_INDEX_FILE_NAME, TRASH_LOCK_FILE_NAME};
+use crate::paths::{
+    COPY_STAGING_PREFIX, IGNORE_FILE_NAME, MOVE_STAGING_PREFIX, TRASH_INDEX_FILE_NAME,
+    TRASH_LOCK_FILE_NAME,
+};
 
 const MAX_SEARCH_DEPTH: usize = 10;
 
 fn is_internal_bookkeeping_name(name: &str) -> bool {
     matches!(name, TRASH_INDEX_FILE_NAME | TRASH_LOCK_FILE_NAME)
+        || name.starts_with(COPY_STAGING_PREFIX)
 }
 
 /// Get file mode/permissions from metadata
@@ -112,6 +116,11 @@ pub fn spawn_recursive_scan(
             .max_depth(Some(MAX_SEARCH_DEPTH));
         builder.add_custom_ignore_filename(IGNORE_FILE_NAME);
         builder.add_custom_ignore_filename(".ignore");
+        builder.filter_entry(|entry| {
+            entry.file_name().to_str().is_none_or(|name| {
+                !is_internal_bookkeeping_name(name) && !name.starts_with(MOVE_STAGING_PREFIX)
+            })
+        });
 
         // Use available CPU cores for parallel I/O
         let num_threads = std::thread::available_parallelism()

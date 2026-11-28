@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use crate::paths::IGNORE_FILE_NAME;
+use crate::paths::{COPY_STAGING_PREFIX, IGNORE_FILE_NAME, MOVE_STAGING_PREFIX};
 
 /// A single grep match result
 #[derive(Debug, Clone)]
@@ -327,6 +327,9 @@ fn run_ripgrep(
     ]);
     if show_hidden {
         cmd.arg("--hidden");
+    }
+    for prefix in [COPY_STAGING_PREFIX, MOVE_STAGING_PREFIX] {
+        cmd.arg("--glob").arg(format!("!**/{prefix}*"));
     }
     for name in [IGNORE_FILE_NAME, ".ignore"] {
         if root.join(name).is_file() {

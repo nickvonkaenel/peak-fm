@@ -24,6 +24,26 @@ pub enum FsOperation {
     },
 }
 
+impl FsOperation {
+    pub fn source(&self) -> Option<&PathBuf> {
+        match self {
+            Self::Delete { path }
+            | Self::Rename { from: path, .. }
+            | Self::Copy { from: path, .. } => Some(path),
+            Self::Create { .. } => None,
+        }
+    }
+
+    pub fn destination(&self) -> Option<&Path> {
+        match self {
+            Self::Create { path, .. }
+            | Self::Rename { to: path, .. }
+            | Self::Copy { to: path, .. } => Some(path),
+            Self::Delete { .. } => None,
+        }
+    }
+}
+
 pub fn compute_diff(buffer: &Buffer) -> Vec<FsOperation> {
     let mut ops = Vec::new();
 
@@ -148,8 +168,13 @@ pub fn topological_sort(ops: &mut Vec<FsOperation>) {
     // Add the dependencies that numeric priorities cannot represent: moving
     // an existing destination away, and creating explicit parent directories.
     let mut movers = HashMap::new();
+    let mut deletes = HashMap::new();
+    let mut producers = HashMap::new();
     let mut directories = HashMap::new();
     for (index, op) in ops.iter().enumerate() {
+        if let Some(destination) = op.destination() {
+            producers.insert(destination, index);
+        }
         match op {
             FsOperation::Rename { from, .. } => {
                 movers.insert(from.as_path(), index);
@@ -157,28 +182,47 @@ pub fn topological_sort(ops: &mut Vec<FsOperation>) {
             FsOperation::Create { path, is_dir: true } => {
                 directories.insert(path.as_path(), index);
             }
+            FsOperation::Delete { path } => {
+                deletes.insert(path.as_path(), index);
+            }
             _ => {}
         }
     }
     let mut waiting = vec![Vec::new(); ops.len()];
     let mut dependencies = vec![0; ops.len()];
+    let mut precedes = |before: usize, after: usize| {
+        if before != after {
+            waiting[before].push(after);
+            dependencies[after] += 1;
+        }
+    };
     for (index, op) in ops.iter().enumerate() {
-        let destination = match op {
-            FsOperation::Delete { .. } => continue,
-            FsOperation::Rename { to, .. } | FsOperation::Copy { to, .. } => to,
-            FsOperation::Create { path, .. } => path,
+        let Some(destination) = op.destination() else {
+            continue;
         };
-        if let Some(&first) = movers.get(destination.as_path()) {
-            waiting[first].push(index);
-            dependencies[index] += 1;
+        if let Some(&first) = movers.get(destination) {
+            precedes(first, index);
         }
         for first in destination
             .ancestors()
             .skip(1)
             .filter_map(|p| directories.get(p))
         {
-            waiting[*first].push(index);
-            dependencies[index] += 1;
+            precedes(*first, index);
+        }
+        if let FsOperation::Copy { from, .. } = op {
+            let mut source_is_consumed = false;
+            for &consumer in from.ancestors().filter_map(|parent| deletes.get(parent)) {
+                precedes(index, consumer);
+                source_is_consumed = true;
+            }
+            if let Some(&consumer) = movers.get(from.as_path()) {
+                precedes(index, consumer);
+            } else if !source_is_consumed {
+                if let Some(&producer) = producers.get(from.as_path()) {
+                    precedes(producer, index);
+                }
+            }
         }
     }
     let mut ready: std::collections::BTreeSet<_> =

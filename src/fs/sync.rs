@@ -7,7 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::core::{entry::FileIdentity, FsOperation};
 #[cfg(not(test))]
 use crate::paths::APP_DIR_NAME;
-use crate::paths::{TRASH_INDEX_FILE_NAME, TRASH_LOCK_FILE_NAME};
+use crate::paths::{
+    COPY_STAGING_PREFIX, MOVE_STAGING_PREFIX, TRASH_INDEX_FILE_NAME, TRASH_LOCK_FILE_NAME,
+};
 
 /// Name of the hidden bookkeeping file inside the trash that maps each trashed
 /// entry to the absolute path it was deleted from, so it can be restored.
@@ -221,27 +223,32 @@ fn is_symlink(path: &Path) -> bool {
 fn rename_new(src: &Path, dst: &Path) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    let src = CString::new(src.as_os_str().as_bytes())?;
-    let dst = CString::new(dst.as_os_str().as_bytes())?;
+    let src_c = CString::new(src.as_os_str().as_bytes())?;
+    let dst_c = CString::new(dst.as_os_str().as_bytes())?;
     // SAFETY: both pointers refer to live, NUL-terminated pathnames.
     #[cfg(target_os = "macos")]
-    let result = unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) };
+    let result = unsafe { libc::renamex_np(src_c.as_ptr(), dst_c.as_ptr(), libc::RENAME_EXCL) };
     #[cfg(target_os = "linux")]
     let result = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
             libc::AT_FDCWD,
-            src.as_ptr(),
+            src_c.as_ptr(),
             libc::AT_FDCWD,
-            dst.as_ptr(),
+            dst_c.as_ptr(),
             libc::RENAME_NOREPLACE,
         )
     };
     if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+        return Ok(());
     }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error().is_some_and(|code| {
+        [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+    }) {
+        return rename_by_linking(src, dst);
+    }
+    Err(error)
 }
 
 #[cfg(windows)]
@@ -272,13 +279,32 @@ fn rename_new(src: &Path, dst: &Path) -> io::Result<()> {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn rename_new(src: &Path, dst: &Path) -> io::Result<()> {
-    if dst.symlink_metadata().is_ok() {
+    rename_by_linking(src, dst)
+}
+
+#[cfg(not(windows))]
+fn rename_by_linking(src: &Path, dst: &Path) -> io::Result<()> {
+    let metadata = src.symlink_metadata()?;
+    if metadata.is_dir() {
         return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "destination exists",
+            io::ErrorKind::Unsupported,
+            "filesystem does not support a no-overwrite directory rename",
         ));
     }
-    fs::rename(src, dst)
+    if metadata.is_symlink() {
+        copy_symlink(src, dst)?;
+    } else {
+        fs::hard_link(src, dst)?;
+    }
+    fs::remove_file(src).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "source could not be removed after publishing {}: {error}",
+                dst.display()
+            ),
+        )
+    })
 }
 
 /// Move a file or directory, falling back to copy + delete for cross-device
@@ -299,9 +325,18 @@ fn move_across_devices(src: &Path, dst: &Path) -> io::Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let retired = tempfile::Builder::new()
-        .prefix(".peak-fm-move-")
+        .prefix(MOVE_STAGING_PREFIX)
         .tempdir_in(source_parent)?;
     let original = retired.path().join("entry");
+    let staged_entry = staged.path().join("entry");
+    let recovery = serde_json::json!({
+        "source": encode_origin(&absolute_path(src)),
+        "destination": encode_origin(&absolute_path(dst)),
+        "staged_copy": encode_origin(&absolute_path(&staged_entry)),
+    });
+    let marker = fs::File::create_new(retired.path().join("recovery.json"))?;
+    serde_json::to_writer(&marker, &recovery)?;
+    marker.sync_all()?;
     // Removing the source name is a single rename on its original device.
     // Until publication succeeds, the retired copy can be restored intact.
     rename_new(src, &original)?;
@@ -309,7 +344,7 @@ fn move_across_devices(src: &Path, dst: &Path) -> io::Result<()> {
         if FileIdentity::from_metadata(&metadata) != identity {
             return Err(io::Error::other("source was replaced while copying"));
         }
-        rename_new(&staged.path().join("entry"), dst)
+        rename_new(&staged_entry, dst)
     });
     if let Err(publish_error) = publish {
         if let Err(restore_error) = rename_new(&original, src) {
@@ -317,6 +352,10 @@ fn move_across_devices(src: &Path, dst: &Path) -> io::Result<()> {
             return Err(io::Error::other(format!("could not publish move ({publish_error}) or restore the original name ({restore_error}); original preserved at {}", preserved.display())));
         }
         return Err(publish_error);
+    }
+    // Keep the manifest if the original bytes cannot be fully removed.
+    if remove_trash_entry(&original).is_err() {
+        let _ = retired.keep();
     }
     Ok(())
 }
@@ -681,11 +720,10 @@ pub fn validate_operations(ops: &[FsOperation]) -> Result<(), String> {
                     return Err("Cannot create: path contains invalid characters".to_string());
                 }
 
-                // Strip trailing slash for path checking
-                let check_path = path;
+                let check_path: PathBuf = path.components().collect();
 
                 // Skip existence check if this path will be deleted first
-                if check_path.symlink_metadata().is_ok() && !vacated.contains(check_path) {
+                if check_path.symlink_metadata().is_ok() && !vacated.contains(&check_path) {
                     let name = check_path
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
@@ -724,10 +762,10 @@ pub fn validate_operations(ops: &[FsOperation]) -> Result<(), String> {
                     }
                 }
 
-                let check_path = to;
+                let check_path: PathBuf = to.components().collect();
 
                 // Skip existence check if this path will be deleted first
-                if check_path.symlink_metadata().is_ok() && !vacated.contains(check_path) {
+                if check_path.symlink_metadata().is_ok() && !vacated.contains(&check_path) {
                     let name = check_path
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
@@ -772,7 +810,8 @@ pub fn validate_operations(ops: &[FsOperation]) -> Result<(), String> {
                 }
 
                 // Skip existence check if this path will be deleted first
-                if to.symlink_metadata().is_ok() && !vacated.contains(to) {
+                let check_path: PathBuf = to.components().collect();
+                if check_path.symlink_metadata().is_ok() && !vacated.contains(&check_path) {
                     let name = to
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
@@ -818,13 +857,14 @@ pub fn apply_operations(ops: &[FsOperation]) -> io::Result<()> {
                 }
             }
             FsOperation::Rename { from, to } => {
+                let to: PathBuf = to.components().collect();
                 // Create parent directory if it doesn't exist
                 if let Some(parent) = to.parent() {
                     if !parent.as_os_str().is_empty() && !parent.exists() {
                         fs::create_dir_all(parent)?;
                     }
                 }
-                if let Err(e) = move_path(from, to) {
+                if let Err(e) = move_path(from, &to) {
                     let name = from.file_name().and_then(|n| n.to_str()).unwrap_or("file");
                     return Err(io::Error::new(
                         e.kind(),
@@ -833,13 +873,16 @@ pub fn apply_operations(ops: &[FsOperation]) -> io::Result<()> {
                 }
             }
             FsOperation::Create { path, is_dir } => {
+                let path: PathBuf = path.components().collect();
                 if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
                 }
                 let result = if *is_dir {
-                    fs::create_dir(path)
+                    fs::create_dir(&path)
                 } else {
-                    fs::File::create_new(path).map(|_| ())
+                    fs::File::create_new(&path).map(|_| ())
                 };
 
                 if let Err(e) = result {
@@ -851,8 +894,9 @@ pub fn apply_operations(ops: &[FsOperation]) -> io::Result<()> {
                 }
             }
             FsOperation::Copy { from, to, .. } => {
+                let to: PathBuf = to.components().collect();
                 // Skip if source and destination are the same (prevents data loss)
-                if from == to {
+                if from == &to {
                     continue;
                 }
                 // Also check canonical paths to catch symlink/relative path cases
@@ -862,7 +906,7 @@ pub fn apply_operations(ops: &[FsOperation]) -> io::Result<()> {
                     }
                 }
 
-                let result = copy_new(from, to);
+                let result = copy_new(from, &to);
 
                 if let Err(e) = result {
                     let name = from.file_name().and_then(|n| n.to_str()).unwrap_or("file");
@@ -1051,7 +1095,7 @@ fn stage_copy(src: &Path, dst: &Path) -> io::Result<tempfile::TempDir> {
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let staging = tempfile::Builder::new()
-        .prefix(".peak-fm-copy-")
+        .prefix(COPY_STAGING_PREFIX)
         .tempdir_in(parent)?;
     let dst = staging.path().join("entry");
     let meta = src.symlink_metadata()?;
@@ -1073,7 +1117,28 @@ fn copy_regular_file_new(src: &Path, dst: &Path, metadata: &fs::Metadata) -> io:
             "source is not a regular file",
         ));
     }
-    let mut source = fs::File::open(src)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    let mut source = options.open(src)?;
+    let opened = source.metadata()?;
+    if !opened.is_file()
+        || FileIdentity::from_metadata(&opened) != FileIdentity::from_metadata(metadata)
+    {
+        return Err(io::Error::other(
+            "copy source changed before it could be opened",
+        ));
+    }
     let mut destination = fs::File::create_new(dst)?;
     // Write through the same handle that claimed the destination name.
     io::copy(&mut source, &mut destination)?;
@@ -1323,6 +1388,46 @@ mod tests {
         assert_eq!(fs::read_to_string(&source).unwrap(), "original");
         assert_eq!(fs::read_to_string(&destination).unwrap(), "pre-existing");
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn trailing_separator_does_not_hide_an_occupied_destination() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("occupied.txt");
+        fs::write(&path, "preserve").unwrap();
+        let mut with_separator = path.clone().into_os_string();
+        with_separator.push(std::path::MAIN_SEPARATOR_STR);
+        let ops = [FsOperation::Create {
+            path: with_separator.into(),
+            is_dir: false,
+        }];
+        assert!(validate_operations(&ops).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "preserve");
+        fs::remove_file(&path).unwrap();
+        apply_operations(&ops).unwrap();
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn copy_precedes_deletion_of_its_source() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("original.txt");
+        let destination = temp.path().join("copy.txt");
+        fs::write(&source, "preserve").unwrap();
+        let mut ops = vec![
+            FsOperation::Delete {
+                path: source.clone(),
+            },
+            FsOperation::Copy {
+                from: source.clone(),
+                to: destination.clone(),
+                is_dir: false,
+            },
+        ];
+        crate::core::topological_sort(&mut ops);
+        apply_operations(&ops).unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::read_to_string(destination).unwrap(), "preserve");
     }
 
     #[test]

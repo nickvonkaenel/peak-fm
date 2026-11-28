@@ -24,7 +24,9 @@ use std::sync::mpsc::Receiver;
 
 use crate::config::Config;
 use crate::core::audio::AudioPlayer;
+use crate::core::entry::FileIdentity;
 use crate::core::image::{ImageLoadResult, ImageLoader};
+use crate::core::operations::check_source;
 use crate::core::{
     available_themes, compute_diff, current_theme, load_preview, set_theme, theme_load_warnings,
     BufferLine, DisplayInfo, FsOperation, GlobalOperationStore, GrepMatch, GrepModeState, Pane,
@@ -1116,14 +1118,24 @@ impl App {
         }
 
         // 4. Apply operations to filesystem
-        if let Err(error) = self.global_operations.check_sources() {
-            self.set_status(format!("Sync error: {error}"));
-            return Err(error);
-        }
+        let mut identities = match self.global_operations.checked_source_identities() {
+            Ok(identities) => identities,
+            Err(error) => {
+                self.set_status(format!("Sync error: {error}"));
+                return Err(error);
+            }
+        };
         for (index, op) in ops.iter().enumerate() {
-            if let Err(error) = fs::apply_operations(std::slice::from_ref(op)) {
+            let result = op
+                .source()
+                .map_or(Ok(()), |source| {
+                    check_source(source, identities.get(source).copied())
+                })
+                .and_then(|()| fs::apply_operations(std::slice::from_ref(op)));
+            if let Err(error) = result {
                 if index > 0 {
-                    self.global_operations.finish_prefix(&ops[..index]);
+                    self.global_operations
+                        .finish_prefix(&ops[..index], &identities);
                     if let Err(refresh_error) = self.rebuild_after_sync() {
                         self.set_status(format!("Synced {index} operation(s). Sync error: {error}. Refresh error: {refresh_error}"));
                         return Err(error);
@@ -1131,6 +1143,19 @@ impl App {
                 }
                 self.set_status(format!("Synced {index} operation(s). Sync error: {error}"));
                 return Err(error);
+            }
+            if let FsOperation::Rename { from, .. } | FsOperation::Delete { path: from } = op {
+                identities.remove(from);
+            }
+            if let Some(destination) = op.destination() {
+                let destination: PathBuf = destination.components().collect();
+                if let Some(identity) = destination
+                    .symlink_metadata()
+                    .ok()
+                    .and_then(|metadata| FileIdentity::from_metadata(&metadata))
+                {
+                    identities.insert(destination, identity);
+                }
             }
         }
 

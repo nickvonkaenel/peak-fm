@@ -368,6 +368,7 @@ impl AudioPlayer {
     pub fn resume(&self) {
         if let Some(pending) = self.pending_seek.lock().as_mut() {
             pending.paused = false;
+            return;
         }
         if let Some(sink) = self.current_sink.lock().as_ref() {
             // Restart timer when resuming
@@ -501,6 +502,9 @@ impl AudioPlayer {
             return;
         };
         let paused = !self.is_playing();
+        if !paused && !self.is_seeking() {
+            self.pause();
+        }
         *self.pending_seek.lock() = Some(PendingSeek { position, paused });
         self.seeks.replace(Some((path, position)));
     }
@@ -511,8 +515,15 @@ impl AudioPlayer {
 
     pub fn poll_seek(&self) -> Result<(), String> {
         if let Some(result) = self.seeks.take() {
-            if let Some(pending) = self.pending_seek.lock().take() {
-                self.replace_source(result?, pending.position, pending.paused)?;
+            let pending = self.pending_seek.lock().take();
+            if let Some(pending) = pending {
+                let replace = result.and_then(|decoder| {
+                    self.replace_source(decoder, pending.position, pending.paused)
+                });
+                if replace.is_err() && !pending.paused {
+                    self.resume();
+                }
+                return replace;
             }
         }
         Ok(())

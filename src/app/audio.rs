@@ -836,10 +836,10 @@ impl AudioModeState {
 
             let active = player.is_playing() || player.is_paused();
             let position = player.get_position();
-            player.set_pitch(ratio);
             if active {
                 player.seek(position);
             }
+            player.set_pitch(ratio);
         }
     }
 
