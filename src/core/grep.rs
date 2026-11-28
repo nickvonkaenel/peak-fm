@@ -572,6 +572,26 @@ mod tests {
     }
 
     #[test]
+    fn short_utf8_and_missing_match_files_are_distinguished() {
+        let root = tempfile::tempdir().unwrap();
+        let path = Path::new("short.txt");
+        std::fs::write(root.path().join(path), b"ab").unwrap();
+        let process = Mutex::<Process>::default();
+        let mut result = parse_match(b"short.txt", b"1:1:0:ab\n").unwrap();
+
+        MatchFile::open(root.path(), path)
+            .locate(&mut result, &process)
+            .unwrap();
+        assert_eq!(result.encoding, GrepEncoding::Utf8);
+        assert_eq!(result.byte_offset, 0);
+
+        std::fs::remove_file(root.path().join(path)).unwrap();
+        assert!(MatchFile::open(root.path(), path)
+            .locate(&mut result, &process)
+            .is_err());
+    }
+
+    #[test]
     fn ripgrep_bom_matches_preview_the_numbered_source_lines() {
         use crate::core::preview::FilePreview;
 
