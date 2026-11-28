@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration as StdDuration, SystemTime};
 
 use crate::paths::APP_DIR_NAME;
@@ -291,13 +291,7 @@ impl WaveformData {
         Some(region_start as f32 / self.peaks.len() as f32)
     }
 
-    pub fn generate_progressive(
-        path: &Path,
-        target_width: usize,
-        sender: &Sender<(PathBuf, WaveformData, StdDuration)>,
-        progressive: bool,
-    ) -> Result<Self, String> {
-        let path_buf = path.to_path_buf();
+    fn decode(path: &Path, target_width: usize, cancelled: &AtomicBool) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| e.to_string())?;
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -333,6 +327,9 @@ impl WaveformData {
 
         // Decode all samples
         while let Ok(packet) = format.next_packet() {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("Preview superseded".into());
+            }
             if packet.track_id() != track_id {
                 continue;
             }
@@ -379,9 +376,11 @@ impl WaveformData {
         // Downsample to target width with progressive updates
         let mut peaks = Vec::with_capacity(target_width);
         let total_samples = samples.len();
-        const UPDATE_EVERY: usize = 20; // Send update every 20 peaks
 
         for bucket_idx in 0..target_width {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("Preview superseded".into());
+            }
             // Calculate the exact range of samples for this bucket
             let start = (bucket_idx * total_samples) / target_width;
             let end = ((bucket_idx + 1) * total_samples) / target_width;
@@ -399,23 +398,6 @@ impl WaveformData {
             }
 
             peaks.push((min, max));
-
-            // Send progressive update every UPDATE_EVERY buckets (only if progressive mode is enabled)
-            if progressive
-                && ((bucket_idx + 1) % UPDATE_EVERY == 0 || bucket_idx == target_width - 1)
-            {
-                let partial_waveform = WaveformData {
-                    version: WAVEFORM_CACHE_VERSION,
-                    peaks: peaks.clone(),
-                    duration,
-                    sample_rate,
-                };
-                let _ = sender.send((
-                    path_buf.clone(),
-                    partial_waveform,
-                    duration.unwrap_or(StdDuration::from_secs(0)),
-                ));
-            }
         }
 
         Ok(Self {
@@ -482,8 +464,7 @@ impl WaveformData {
     pub fn generate_with_cache(
         path: &Path,
         target_width: usize,
-        sender: &Sender<(PathBuf, WaveformData, StdDuration)>,
-        progressive: bool,
+        cancelled: &AtomicBool,
     ) -> Result<Self, String> {
         // Try to load from cache first
         if let Some(cached) = Self::load_from_cache(path) {
@@ -491,7 +472,7 @@ impl WaveformData {
         }
 
         // Cache miss - generate waveform
-        let waveform = Self::generate_progressive(path, target_width, sender, progressive)?;
+        let waveform = Self::decode(path, target_width, cancelled)?;
 
         // Save to cache (ignore errors)
         let _ = waveform.save_to_cache(path);

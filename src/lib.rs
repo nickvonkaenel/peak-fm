@@ -319,17 +319,16 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> 
         };
         let _ = execute!(stdout(), cursor_style);
 
-        // Use 60 FPS (16ms) when audio is playing for smooth visualizations, otherwise 20 FPS (50ms)
-        let is_audio_playing = app
-            .audio_state
-            .as_ref()
-            .map(|s| s.is_playing())
-            .unwrap_or(false);
-        let poll_timeout = if is_audio_playing {
-            Duration::from_millis(16) // ~60 FPS
-        } else {
-            Duration::from_millis(50) // ~20 FPS
-        };
+        // Give streamed index pages and incremental searches another slice promptly.
+        let audio = app.audio_state.as_ref();
+        let poll_timeout =
+            if audio.is_some_and(|s| s.filter_pending() || (s.db_loaded && !s.scan_complete)) {
+                Duration::from_millis(4)
+            } else if audio.is_some_and(|s| s.is_playing()) {
+                Duration::from_millis(16) // ~60 FPS
+            } else {
+                Duration::from_millis(50) // ~20 FPS
+            };
 
         if event::poll(poll_timeout)? {
             if let Event::Key(key) = event::read()? {

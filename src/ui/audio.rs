@@ -276,7 +276,9 @@ pub(super) fn render_audio_mode(frame: &mut Frame, area: Rect, app: &mut App) {
         .as_ref()
         .map(|s| (s.filtered_indices.len(), s.files.len()))
         .unwrap_or((0, 0));
-    let title = if count == total {
+    let title = if app.audio_state.as_ref().is_some_and(|s| s.filter_pending()) {
+        format!(" Audio Files ({count}/{total}, filtering…) ")
+    } else if count == total {
         format!(" Audio Files ({}) ", total)
     } else {
         format!(" Audio Files ({}/{}) ", count, total)

@@ -2,6 +2,10 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 use crate::core::audio::{
@@ -59,6 +63,111 @@ struct ParsedQuery {
     exclusions: Vec<String>,
 }
 
+impl ParsedQuery {
+    fn matches(&self, file: &AudioFile, searchable: &mut String) -> bool {
+        searchable.clear();
+        searchable.push_str(&file.filename);
+        searchable.push(' ');
+        searchable.push_str(file.description.as_deref().unwrap_or_default());
+        if searchable.is_ascii() {
+            searchable.make_ascii_lowercase();
+        } else {
+            *searchable = searchable.to_lowercase();
+        }
+
+        // Check exclusions first - if any exclusion matches, reject
+        for excl in &self.exclusions {
+            if searchable.contains(excl.as_str()) {
+                return false;
+            }
+        }
+
+        // If no OR groups, match everything (after exclusions)
+        if self.or_groups.is_empty() {
+            return true;
+        }
+
+        // Check OR groups - at least one group must match
+        // Within each group, ALL terms must match (AND)
+        self.or_groups
+            .iter()
+            .any(|group| group.iter().all(|term| searchable.contains(term.as_str())))
+    }
+}
+
+enum PreviewResult {
+    Metadata(Option<Metadata>),
+    Waveform(WaveformData),
+}
+
+// Keep at most one running job and one replaceable request per preview lane.
+// The playback lane stays pinned while the selection-only lane follows the cursor.
+#[derive(Default)]
+struct PreviewLoader {
+    target: Option<PathBuf>,
+    waveform: bool,
+    pending: bool,
+    running: Option<(Arc<AtomicBool>, Receiver<PreviewResult>)>,
+}
+
+impl PreviewLoader {
+    fn request(&mut self, target: Option<PathBuf>, waveform: bool) -> bool {
+        if self.target == target && self.waveform == waveform {
+            return false;
+        }
+        if let Some((cancel, _)) = &self.running {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.pending = target.is_some();
+        self.target = target;
+        self.waveform = waveform;
+        true
+    }
+
+    fn poll(&mut self, mut apply: impl FnMut(PreviewResult)) {
+        if let Some((cancel, rx)) = &self.running {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) if !cancel.load(Ordering::Relaxed) => apply(result),
+                    Ok(_) => (),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+            self.running = None;
+        }
+        if !std::mem::take(&mut self.pending) {
+            return;
+        }
+        let Some(path) = self.target.clone() else {
+            return;
+        };
+        let waveform = self.waveform;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        self.running = Some((cancel.clone(), rx));
+        std::thread::spawn(move || {
+            let meta = Metadata::from_file(&path).ok();
+            if tx.send(PreviewResult::Metadata(meta)).is_err() || cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if waveform {
+                if let Ok(data) = WaveformData::generate_with_cache(&path, 400, &cancel) {
+                    let _ = tx.send(PreviewResult::Waveform(data));
+                }
+            }
+        });
+    }
+}
+
+impl Drop for PreviewLoader {
+    fn drop(&mut self) {
+        if let Some((cancel, _)) = &self.running {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// State for audio browser mode
 pub struct AudioModeState {
     pub files: Vec<AudioFile>,
@@ -66,7 +175,9 @@ pub struct AudioModeState {
     pub selected: usize,
     pub scroll_offset: usize,
     pub search_query: String,
-    previous_query: String,
+    filter: Option<ParsedQuery>,
+    filter_cursor: usize,
+    restore_selection: Option<usize>,
     pub browse_mode: bool,
     is_shuffled: bool,
 
@@ -76,6 +187,7 @@ pub struct AudioModeState {
     pub current_waveform: Option<WaveformData>,
     pub selected_metadata: Option<Metadata>, // Metadata for selected file (not necessarily playing)
     pub autoplay: bool,
+    autoplay_due: Option<Instant>,
     pub show_waveform: bool,
     pub show_info: bool,
     pub normalize_waveform: bool,
@@ -88,8 +200,8 @@ pub struct AudioModeState {
     pub normalize_gain: f32, // Calculated gain for normalization
 
     // Waveform background generation
-    waveform_sender: Sender<(PathBuf, WaveformData, Duration)>,
-    waveform_receiver: Receiver<(PathBuf, WaveformData, Duration)>,
+    preview: PreviewLoader,
+    selection_info: PreviewLoader,
 
     // Status
     pub status_message: Option<String>,
@@ -99,8 +211,6 @@ pub struct AudioModeState {
     pub scan_root: PathBuf,
     pub scan_complete: bool,
     scan_receiver: Option<Receiver<AudioFile>>,
-    /// Adaptive batch size for polling (auto-tuned for performance)
-    batch_size: usize,
 
     // Database
     pub db_loaded: bool,
@@ -126,7 +236,6 @@ impl AudioModeState {
         volume: f32,
         analyzer_gradient: bool,
     ) -> Self {
-        let (waveform_sender, waveform_receiver) = channel();
         let player = AudioPlayer::new();
 
         // Convert linear amplitude to dB: dB = 20 * log10(amplitude)
@@ -142,7 +251,9 @@ impl AudioModeState {
             selected: 0,
             scroll_offset: 0,
             search_query: String::new(),
-            previous_query: String::new(),
+            filter: None,
+            filter_cursor: 0,
+            restore_selection: None,
             browse_mode: false,
             is_shuffled: false,
             player,
@@ -150,6 +261,7 @@ impl AudioModeState {
             current_waveform: None,
             selected_metadata: None,
             autoplay,
+            autoplay_due: None,
             show_waveform: true,
             show_info: true,
             normalize_waveform: normalize,
@@ -158,14 +270,13 @@ impl AudioModeState {
             volume_db,
             pitch_semitones: 0.0,
             normalize_gain: 1.0,
-            waveform_sender,
-            waveform_receiver,
+            preview: PreviewLoader::default(),
+            selection_info: PreviewLoader::default(),
             status_message: None,
             status_time: None,
             scan_root,
             scan_complete: false,
             scan_receiver: None,
-            batch_size: 20_000, // Start at previous default, will auto-tune
             db_loaded: false,
             db_file_count: 0,
             db_building: false,
@@ -187,33 +298,23 @@ impl AudioModeState {
             if db_path.exists() {
                 if let Ok(db) = Database::open(&db_path) {
                     if db.is_complete().unwrap_or(false) {
-                        // Load from database in batches (non-blocking)
-                        let (sender, receiver) = channel();
+                        let (sender, receiver) = sync_channel(8192);
                         self.scan_receiver = Some(receiver);
-
-                        let db_path_clone = db_path.clone();
                         std::thread::spawn(move || {
-                            if let Ok(db) = Database::open(&db_path_clone) {
-                                // Load in batches of 50000 for faster loading
-                                const BATCH_SIZE: i64 = 50000;
-                                let mut offset = 0;
-
-                                loop {
-                                    match db.get_files_batch(BATCH_SIZE, offset) {
-                                        Ok(batch) if !batch.is_empty() => {
-                                            for record in batch {
-                                                let file = AudioFile {
-                                                    path: PathBuf::from(&record.file_path),
-                                                    filename: record.file_name,
-                                                    description: record.description,
-                                                };
-                                                if sender.send(file).is_err() {
-                                                    return;
-                                                }
-                                            }
-                                            offset += BATCH_SIZE;
-                                        }
-                                        _ => break,
+                            let mut after = String::new();
+                            while let Ok(batch) = db.get_files_batch(4096, &after) {
+                                let Some(last) = batch.last() else {
+                                    break;
+                                };
+                                after.clone_from(&last.file_path);
+                                for record in batch {
+                                    let file = AudioFile {
+                                        path: PathBuf::from(record.file_path),
+                                        filename: record.file_name,
+                                        description: record.description,
+                                    };
+                                    if sender.send(file).is_err() {
+                                        return;
                                     }
                                 }
                             }
@@ -228,7 +329,7 @@ impl AudioModeState {
         }
 
         // Fall back to filesystem scan
-        let (sender, receiver) = channel();
+        let (sender, receiver) = sync_channel(8192);
         self.scan_receiver = Some(receiver);
 
         let root = self.scan_root.clone();
@@ -240,15 +341,13 @@ impl AudioModeState {
     /// Rebuild the database by rescanning all files
     pub fn rebuild_database(&mut self) {
         self.files.clear();
-        self.filtered_indices.clear();
-        self.selected = 0;
-        self.scroll_offset = 0;
+        self.update_filter();
         self.scan_complete = false;
         self.db_loaded = false;
         self.db_building = true; // Mark DB building as in progress
 
-        // Thread 1: Fast UI scan (parallel, no metadata, no DB)
-        let (ui_sender, ui_receiver) = channel();
+        // Thread 1: Stream path-ordered results without metadata or DB access
+        let (ui_sender, ui_receiver) = sync_channel(8192);
         self.scan_receiver = Some(ui_receiver);
 
         let root_for_ui = self.scan_root.clone();
@@ -284,10 +383,6 @@ impl AudioModeState {
 
     /// Poll for scan results
     pub fn poll_scan(&mut self) {
-        const TARGET_MS: u128 = 10;
-        const MIN_BATCH: usize = 1000;
-        const MAX_BATCH: usize = 50_000;
-
         // Check for database build status messages FIRST (before early return)
         // Collect all messages first to avoid borrow checker issues
         let mut messages = Vec::new();
@@ -329,6 +424,12 @@ impl AudioModeState {
                                     }
                                 }
 
+                                if self.filter.is_some() {
+                                    let selected =
+                                        self.filtered_indices.get(self.selected).copied();
+                                    self.update_filter();
+                                    self.restore_selection = selected;
+                                }
                                 self.db_loaded = true;
                                 self.db_file_count = desc_map.len();
                             }
@@ -344,47 +445,22 @@ impl AudioModeState {
             }
         }
 
-        if self.scan_complete {
-            return;
-        }
-
+        let start = Instant::now();
         if let Some(receiver) = &self.scan_receiver {
-            let start = Instant::now();
             let mut added = 0;
-            let batch_size = self.batch_size;
-
-            loop {
-                if added >= batch_size {
-                    break;
-                }
-
+            while added < 20_000 {
                 match receiver.try_recv() {
                     Ok(file) => {
-                        let idx = self.files.len();
                         self.files.push(file);
-                        // If no search query, add to filtered indices
-                        if self.search_query.is_empty() {
-                            self.filtered_indices.push(idx);
-                        }
                         added += 1;
+                        if added % 256 == 0 && start.elapsed() >= Duration::from_millis(3) {
+                            break;
+                        }
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         self.scan_complete = true;
-                        // Only sort if not loaded from database (database is already sorted)
-                        if !self.db_loaded {
-                            self.files.sort_by(|a, b| a.path.cmp(&b.path));
-                        }
-                        // Rebuild filtered indices
-                        if self.search_query.is_empty() {
-                            self.filtered_indices = (0..self.files.len()).collect();
-                        } else {
-                            self.update_filter();
-                        }
-                        // Load waveform for first item
-                        self.generate_waveform_for_selected();
-
-                        // Update status with final count
+                        self.scan_receiver = None;
                         if self.db_loaded {
                             self.set_status(format!(
                                 "Loaded {} files from database",
@@ -395,37 +471,76 @@ impl AudioModeState {
                     }
                 }
             }
+        }
+        self.advance_filter();
+    }
 
-            // Adapt batch size based on how long this took
-            let elapsed_ms = start.elapsed().as_millis();
-            if elapsed_ms < TARGET_MS / 2 && added == batch_size {
-                // We hit the limit and had time to spare - increase
-                self.batch_size = (self.batch_size * 2).min(MAX_BATCH);
-            } else if elapsed_ms > TARGET_MS * 2 {
-                // Too slow - decrease
-                self.batch_size = (self.batch_size / 2).max(MIN_BATCH);
+    pub fn filter_pending(&self) -> bool {
+        self.filter_cursor < self.files.len()
+    }
+
+    fn advance_filter(&mut self) {
+        let start = Instant::now();
+        let mut searchable = String::new();
+        let initially_empty = self.filtered_indices.is_empty();
+        while self.filter_cursor < self.files.len() {
+            let end = (self.filter_cursor + 256).min(self.files.len());
+            let range = self.filter_cursor..end;
+            if let Some(query) = &self.filter {
+                self.filtered_indices
+                    .extend(range.filter(|&i| query.matches(&self.files[i], &mut searchable)));
+            } else {
+                self.filtered_indices.extend(range);
             }
+            self.filter_cursor = end;
+            if start.elapsed() >= Duration::from_millis(4) {
+                break;
+            }
+        }
+        let mut selection_restored = false;
+        if let Some(target) = self.restore_selection {
+            if target < self.filter_cursor {
+                if let Ok(position) = self.filtered_indices.binary_search(&target) {
+                    self.selected = position;
+                    selection_restored = true;
+                }
+                self.restore_selection = None;
+            }
+        }
+        if selection_restored || (initially_empty && !self.filtered_indices.is_empty()) {
+            self.generate_waveform_for_selected();
         }
     }
 
     /// Poll for waveform generation results
     pub fn poll_waveform(&mut self) {
-        while let Ok((path, waveform, _elapsed)) = self.waveform_receiver.try_recv() {
-            // Apply if it matches the currently selected file
-            if let Some(selected_file) = self.selected_file() {
-                if selected_file.path == path {
-                    // Calculate normalization gain from waveform (-1 dB target)
-                    // -1 dB = 10^(-1/20) ≈ 0.8913
-                    let target_db = -1.0;
-                    let target_amplitude = 10.0_f32.powf(target_db / 20.0);
-                    self.normalize_gain = waveform.calculate_normalize_gain(target_amplitude);
-                    self.current_waveform = Some(waveform);
-
-                    // Update volume to apply normalization if enabled
-                    self.update_volume();
-                }
-            }
+        if self.autoplay_due.is_some_and(|due| Instant::now() >= due) {
+            self.play_selected();
         }
+        let selected_is_preview =
+            self.selected_file().map(|f| &f.path) == self.preview.target.as_ref();
+        let mut volume_changed = false;
+        self.preview.poll(|result| match result {
+            PreviewResult::Metadata(meta) => {
+                if selected_is_preview {
+                    self.selected_metadata.clone_from(&meta);
+                }
+                self.current_metadata = meta;
+            }
+            PreviewResult::Waveform(waveform) => {
+                self.normalize_gain = waveform.calculate_normalize_gain(10.0_f32.powf(-1.0 / 20.0));
+                self.current_waveform = Some(waveform);
+                volume_changed = true;
+            }
+        });
+        if volume_changed {
+            self.update_volume();
+        }
+        self.selection_info.poll(|result| {
+            if let PreviewResult::Metadata(meta) = result {
+                self.selected_metadata = meta;
+            }
+        });
     }
 
     /// Poll for analyzer frames (called from main event loop)
@@ -579,11 +694,7 @@ impl AudioModeState {
     pub fn move_up(&mut self) {
         if self.selected > 0 {
             self.selected -= 1;
-            if self.autoplay {
-                self.play_selected();
-            } else {
-                self.generate_waveform_for_selected();
-            }
+            self.selection_moved();
         }
     }
 
@@ -591,11 +702,7 @@ impl AudioModeState {
     pub fn move_down(&mut self) {
         if self.selected < self.filtered_indices.len().saturating_sub(1) {
             self.selected += 1;
-            if self.autoplay {
-                self.play_selected();
-            } else {
-                self.generate_waveform_for_selected();
-            }
+            self.selection_moved();
         }
     }
 
@@ -603,11 +710,7 @@ impl AudioModeState {
     pub fn move_half_page_up(&mut self, visible_height: usize) {
         let half = (visible_height / 2).max(1);
         self.selected = self.selected.saturating_sub(half);
-        if self.autoplay {
-            self.play_selected();
-        } else {
-            self.generate_waveform_for_selected();
-        }
+        self.selection_moved();
     }
 
     /// Move half page down
@@ -615,22 +718,14 @@ impl AudioModeState {
         let half = (visible_height / 2).max(1);
         let max = self.filtered_indices.len().saturating_sub(1);
         self.selected = (self.selected + half).min(max);
-        if self.autoplay {
-            self.play_selected();
-        } else {
-            self.generate_waveform_for_selected();
-        }
+        self.selection_moved();
     }
 
     /// Jump to top
     pub fn move_to_top(&mut self) {
         if !self.filtered_indices.is_empty() {
             self.selected = 0;
-            if self.autoplay {
-                self.play_selected();
-            } else {
-                self.generate_waveform_for_selected();
-            }
+            self.selection_moved();
         }
     }
 
@@ -638,11 +733,7 @@ impl AudioModeState {
     pub fn move_to_bottom(&mut self) {
         if !self.filtered_indices.is_empty() {
             self.selected = self.filtered_indices.len().saturating_sub(1);
-            if self.autoplay {
-                self.play_selected();
-            } else {
-                self.generate_waveform_for_selected();
-            }
+            self.selection_moved();
         }
     }
 
@@ -654,11 +745,7 @@ impl AudioModeState {
         self.is_shuffled = true;
         self.selected = 0;
         self.scroll_offset = 0;
-        if self.autoplay {
-            self.play_selected();
-        } else {
-            self.generate_waveform_for_selected();
-        }
+        self.selection_moved();
     }
 
     /// Jump to a random result, or unshuffle if currently shuffled
@@ -688,48 +775,48 @@ impl AudioModeState {
             }
 
             self.scroll_offset = 0;
-            if self.autoplay {
-                self.play_selected();
-            } else {
-                self.generate_waveform_for_selected();
-            }
+            self.selection_moved();
         } else {
             // Not shuffled, jump to random
             use rand::Rng;
             let mut rng = rand::thread_rng();
             self.selected = rng.gen_range(0..self.filtered_indices.len());
-            if self.autoplay {
-                self.play_selected();
-            } else {
-                self.generate_waveform_for_selected();
-            }
+            self.selection_moved();
+        }
+    }
+
+    fn selection_moved(&mut self) {
+        self.restore_selection = None;
+        if self.autoplay && self.player.is_some() {
+            self.selected_metadata = None;
+            self.selection_info.request(None, false);
+            self.autoplay_due = Some(Instant::now() + Duration::from_millis(65));
+        } else {
+            self.generate_waveform_for_selected();
         }
     }
 
     /// Play the selected file
     pub fn play_selected(&mut self) {
+        self.autoplay_due = None;
         if let Some(file) = self.selected_file() {
             let path = file.path.clone();
 
             if let Some(player) = &self.player {
                 if let Err(e) = player.play(path.clone()) {
+                    self.generate_waveform_for_selected();
                     self.set_status(format!("Failed to play: {}", e));
                     return;
                 }
 
-                // Load metadata for both selected and current
-                let metadata = Metadata::from_file(&path).ok();
-                self.selected_metadata = metadata.clone();
-                self.current_metadata = metadata;
-
-                // Generate waveform
-                self.generate_waveform_for_file(&path);
+                self.request_preview(Some(path), true);
             }
         }
     }
 
     /// Toggle play/pause
     pub fn toggle_play_pause(&mut self) {
+        self.autoplay_due = None;
         // If a different file is selected, play it
         if !self.is_selected_file_playing() {
             self.play_selected();
@@ -762,7 +849,7 @@ impl AudioModeState {
         if let Some(player) = &self.player {
             player.stop();
         }
-        self.current_metadata = None;
+        self.generate_waveform_for_selected();
         // Fade-to-zero is now handled by poll_analyzer()
     }
 
@@ -1038,6 +1125,9 @@ impl AudioModeState {
     /// Toggle autoplay mode
     pub fn toggle_autoplay(&mut self) {
         self.autoplay = !self.autoplay;
+        if !self.autoplay {
+            self.generate_waveform_for_selected();
+        }
     }
 
     /// Toggle info panel display
@@ -1079,10 +1169,7 @@ impl AudioModeState {
     /// Clear the search query
     pub fn clear_search(&mut self) {
         self.search_query.clear();
-        self.filtered_indices = (0..self.files.len()).collect();
-        self.selected = 0;
-        self.scroll_offset = 0;
-        self.is_shuffled = false;
+        self.update_filter();
     }
 
     /// Delete last word from search
@@ -1102,64 +1189,14 @@ impl AudioModeState {
     /// - Hyphens for NOT: -pig excludes pig
     /// - Quotes for exact phrases: "big bird" matches exactly
     fn update_filter(&mut self) {
-        if self.search_query.is_empty() {
-            self.filtered_indices = (0..self.files.len()).collect();
-            self.previous_query.clear();
-        } else {
-            let query_lower = self.search_query.to_lowercase();
-
-            // Parse the query into search terms
-            let parsed = Self::parse_search_query(&query_lower);
-
-            // Helper to check if a file matches the search criteria
-            let matches_query = |file: &AudioFile| {
-                let filename_lower = file.filename.to_lowercase();
-                let desc_lower = file
-                    .description
-                    .as_ref()
-                    .map(|d| d.to_lowercase())
-                    .unwrap_or_default();
-                let searchable = format!("{} {}", filename_lower, desc_lower);
-
-                // Check exclusions first - if any exclusion matches, reject
-                for excl in &parsed.exclusions {
-                    if searchable.contains(excl.as_str()) {
-                        return false;
-                    }
-                }
-
-                // If no OR groups, match everything (after exclusions)
-                if parsed.or_groups.is_empty() {
-                    return true;
-                }
-
-                // Check OR groups - at least one group must match
-                // Within each group, ALL terms must match (AND)
-                parsed
-                    .or_groups
-                    .iter()
-                    .any(|group| group.iter().all(|term| searchable.contains(term.as_str())))
-            };
-
-            // Always do full search for boolean queries (incremental is complex)
-            self.filtered_indices = self
-                .files
-                .iter()
-                .enumerate()
-                .filter(|(_, file)| matches_query(file))
-                .map(|(i, _)| i)
-                .collect();
-
-            self.previous_query = self.search_query.clone();
-        }
-
-        // Reset selection if out of bounds
-        if self.selected >= self.filtered_indices.len() {
-            self.selected = self.filtered_indices.len().saturating_sub(1);
-        }
+        self.restore_selection = None;
+        self.filter = (!self.search_query.is_empty())
+            .then(|| Self::parse_search_query(&self.search_query.to_lowercase()));
+        self.filtered_indices.clear();
+        self.filter_cursor = 0;
+        self.selected = 0;
         self.scroll_offset = 0;
-        self.is_shuffled = false; // Reset shuffle state when filter changes
-
+        self.is_shuffled = false;
         self.generate_waveform_for_selected();
     }
 
@@ -1230,59 +1267,30 @@ impl AudioModeState {
 
     /// Generate waveform and load metadata for the selected file
     fn generate_waveform_for_selected(&mut self) {
-        if let Some(file) = self.selected_file() {
-            let path = file.path.clone();
-
-            // Always load metadata for the selected file (for info panel)
-            self.selected_metadata = Metadata::from_file(&path).ok();
-
-            // Don't update waveform if already playing
-            let is_playing_or_paused = if let Some(player) = &self.player {
-                player.is_playing() || player.is_paused()
-            } else {
-                false
-            };
-
-            if is_playing_or_paused {
-                return;
+        self.autoplay_due = None;
+        let path = self.selected_file().map(|file| file.path.clone());
+        if (self.is_playing() || self.is_paused()) && path != self.preview.target {
+            if path.is_none() || self.selection_info.target != path {
+                self.selection_info.request(path, false);
+                self.selected_metadata = None;
             }
-
-            // Load metadata for stopped file
-            self.current_metadata = self.selected_metadata.clone();
-
-            // Generate waveform if enabled
-            if self.show_waveform {
-                self.generate_waveform_for_file(&path);
-            }
-        }
-    }
-
-    fn generate_waveform_for_file(&mut self, path: &PathBuf) {
-        // Try cache first
-        if let Some(cached) = WaveformData::load_from_cache(path) {
-            // Calculate normalization gain from cached waveform (-1 dB target)
-            // -1 dB = 10^(-1/20) ≈ 0.8913
-            let target_db = -1.0;
-            let target_amplitude = 10.0_f32.powf(target_db / 20.0);
-            self.normalize_gain = cached.calculate_normalize_gain(target_amplitude);
-            self.current_waveform = Some(cached);
-            // Update volume to apply normalization if enabled
-            self.update_volume();
             return;
         }
+        self.request_preview(
+            path,
+            self.show_waveform || self.is_playing() || self.is_paused(),
+        );
+    }
 
-        // Generate in background
-        let path_clone = path.clone();
-        let sender = self.waveform_sender.clone();
-        std::thread::spawn(move || {
-            let start = Instant::now();
-            if let Ok(waveform) =
-                WaveformData::generate_with_cache(&path_clone, 400, &sender, false)
-            {
-                let elapsed = start.elapsed();
-                let _ = sender.send((path_clone, waveform, elapsed));
-            }
-        });
+    fn request_preview(&mut self, path: Option<PathBuf>, waveform: bool) {
+        self.selection_info.request(None, false);
+        if self.preview.request(path, waveform) {
+            self.current_metadata = None;
+            self.current_waveform = None;
+            self.normalize_gain = 1.0;
+            self.update_volume();
+        }
+        self.selected_metadata.clone_from(&self.current_metadata);
     }
 
     /// Adjust scroll offset to keep selection visible
@@ -1359,68 +1367,37 @@ fn is_audio_file(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Scan a directory recursively for audio files using parallel walking
-fn scan_audio_files(root: &PathBuf, sender: Sender<AudioFile>) {
-    use ignore::{WalkBuilder, WalkState};
-    use std::sync::Arc;
-
-    let mut builder = WalkBuilder::new(root);
-    builder
-        .hidden(true) // Skip hidden files/dirs
+/// Emit files in path order so their indices and the browser's working order
+/// stay stable from the first result through scan completion.
+fn scan_audio_files(root: &std::path::Path, sender: SyncSender<AudioFile>) {
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(true)
         .git_ignore(false)
         .git_global(false)
-        .git_exclude(false);
+        .git_exclude(false)
+        .sort_by_file_name(std::ffi::OsStr::cmp)
+        .build();
 
-    // Use available CPU cores for parallel I/O
-    let num_threads = std::thread::available_parallelism()
-        .map(|p| p.get())
-        .unwrap_or(4);
-    builder.threads(num_threads);
-
-    let parallel_walker = builder.build_parallel();
-    let sender = Arc::new(sender);
-
-    parallel_walker.run(|| {
-        let sender = Arc::clone(&sender);
-
-        Box::new(move |result| {
-            let entry = match result {
-                Ok(e) => e,
-                Err(_) => return WalkState::Continue,
-            };
-
-            let path = entry.path();
-
-            // Skip directories (use cached file_type to avoid extra syscall)
-            let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-            if is_dir {
-                return WalkState::Continue;
-            }
-
-            // Get filename and skip hidden files
-            let filename = match path.file_name().and_then(|n| n.to_str()) {
-                Some(name) if !name.starts_with('.') => name.to_string(),
-                _ => return WalkState::Continue,
-            };
-
-            // Check if it's an audio file
-            if !is_audio_file(path) {
-                return WalkState::Continue;
-            }
-
-            let audio_file = AudioFile {
-                path: path.to_path_buf(),
-                filename,
-                description: None,
-            };
-
-            if sender.send(audio_file).is_err() {
-                return WalkState::Quit;
-            }
-
-            WalkState::Continue
-        })
-    });
+    for entry in walker.flatten() {
+        if entry.file_type().is_some_and(|kind| kind.is_dir()) || !is_audio_file(entry.path()) {
+            continue;
+        }
+        let Some(filename) = entry
+            .file_name()
+            .to_str()
+            .filter(|name| !name.starts_with('.'))
+        else {
+            continue;
+        };
+        let file = AudioFile {
+            filename: filename.to_owned(),
+            path: entry.into_path(),
+            description: None,
+        };
+        if sender.send(file).is_err() {
+            break;
+        }
+    }
 }
 
 /// Sync the database with the filesystem in the background without sending to UI.
@@ -1614,4 +1591,124 @@ fn build_database_silent(
     let _ = db.mark_complete();
 
     Ok((start_time.elapsed(), file_count, updated_count))
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+
+    #[test]
+    fn search_restarts_and_includes_later_scan_results() {
+        let mut state = AudioModeState::new(PathBuf::new(), false, false, false, 1.0, false);
+        let (tx, rx) = channel();
+        state.scan_receiver = Some(rx);
+        state.db_loaded = true;
+        let send = |name: &str, description: &str| {
+            tx.send(AudioFile {
+                filename: name.into(),
+                path: name.into(),
+                description: Some(description.into()),
+            })
+            .unwrap()
+        };
+        send("wind.wav", "soft");
+        send("rain.wav", "heavy");
+        state.search_push_char('i');
+        state.search_push_char('n');
+        state.search_push_char('d');
+        state.poll_scan();
+        assert_eq!(state.filtered_indices, [0]);
+        state.clear_search();
+        for ch in "RAIN,soft -city".chars() {
+            state.search_push_char(ch);
+        }
+        send("echo.wav", "soft");
+        send("city.wav", "rain");
+        drop(tx);
+        state.poll_scan();
+        assert_eq!(state.filtered_indices, [0, 1, 2]);
+        state.move_down();
+        assert_eq!(
+            state.preview.target.as_deref(),
+            Some(std::path::Path::new("rain.wav"))
+        );
+    }
+
+    #[test]
+    fn uncached_walk_streams_in_path_order() {
+        let root = tempfile::tempdir().unwrap();
+        for name in [
+            "b.wav",
+            "a.wav",
+            "a/nested/z.wav",
+            "a/e.mp3",
+            "a/.ignored.wav",
+            "a/readme",
+        ] {
+            let path = root.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, []).unwrap();
+        }
+        let (tx, rx) = sync_channel(8);
+        scan_audio_files(root.path(), tx);
+        let paths: Vec<_> = rx
+            .into_iter()
+            .map(|f| f.path.strip_prefix(root.path()).unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            paths,
+            ["a/e.mp3", "a/nested/z.wav", "a.wav", "b.wav"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn finishing_a_scan_keeps_browse_position_and_shuffled_results() {
+        let mut state = AudioModeState::new(PathBuf::new(), false, false, false, 1.0, false);
+        let (tx, rx) = channel();
+        state.scan_receiver = Some(rx);
+        let send = |name: &str| {
+            tx.send(AudioFile {
+                path: name.into(),
+                filename: name.into(),
+                description: None,
+            })
+            .unwrap()
+        };
+        for name in ["a.wav", "b.wav", "c.wav", "d.mp3", "e.wav"] {
+            send(name);
+        }
+        state.search_push_char('w');
+        state.poll_scan();
+        state.shuffle();
+        state.move_to_bottom();
+        state.adjust_scroll(2);
+        let order = state.filtered_indices.clone();
+        let path = state.selected_file().unwrap().path.clone();
+        let position = (state.selected, state.scroll_offset);
+        send("f.wav");
+        drop(tx);
+        state.poll_scan();
+        assert!(state.scan_complete && state.is_shuffled);
+        assert_eq!(state.filtered_indices[..order.len()], order);
+        assert_eq!(state.filtered_indices[order.len()..], [5]);
+        assert_eq!(state.selected_file().unwrap().path, path);
+        assert_eq!((state.selected, state.scroll_offset), position);
+        state.jump_to_random();
+        assert_eq!(state.filtered_indices, [0, 1, 2, 4, 5]);
+        assert_eq!(state.selected_file().unwrap().path, path);
+    }
+
+    #[test]
+    fn superseded_preview_ignores_results_even_when_revisiting_same_path() {
+        let mut loader = PreviewLoader::default();
+        loader.request(Some("a.wav".into()), true);
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        loader.running = Some((cancel.clone(), rx));
+        loader.request(Some("b.wav".into()), true);
+        loader.request(Some("a.wav".into()), true);
+        tx.send(PreviewResult::Metadata(None)).unwrap();
+        loader.poll(|_| panic!("applied superseded metadata"));
+        assert!(loader.pending && cancel.load(Ordering::Relaxed));
+    }
 }

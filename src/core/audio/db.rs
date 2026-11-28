@@ -277,19 +277,20 @@ impl Database {
         Ok(result)
     }
 
-    pub fn get_files_batch(&self, limit: i64, offset: i64) -> Result<Vec<AudioFileRecord>, String> {
+    pub fn get_files_batch(&self, limit: i64, after: &str) -> Result<Vec<AudioFileRecord>, String> {
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT file_path, file_name, description, sample_rate, channels, size, mtime_ns
              FROM audio_files
+             WHERE file_path > ?2
              ORDER BY file_path
-             LIMIT ?1 OFFSET ?2",
+             LIMIT ?1",
             )
             .map_err(|e| e.to_string())?;
 
         let files = stmt
-            .query_map(params![limit, offset], |row| {
+            .query_map(params![limit, after], |row| {
                 Ok(AudioFileRecord {
                     file_path: row.get(0)?,
                     file_name: row.get(1)?,
@@ -339,7 +340,7 @@ mod tests {
 
         db.upsert_files_batch(&records).expect("insert records");
 
-        let loaded = db.get_files_batch(10, 0).expect("load records");
+        let loaded = db.get_files_batch(10, "").expect("load records");
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].file_path, "a.wav");
         assert_eq!(loaded[0].sample_rate, Some(48_000));
@@ -358,7 +359,7 @@ mod tests {
         db.upsert_files_batch(&[record("a.wav", Some("updated"), 150, 2)])
             .expect("update record");
 
-        let loaded = db.get_files_batch(10, 0).expect("load records");
+        let loaded = db.get_files_batch(10, "").expect("load records");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].description.as_deref(), Some("updated"));
         assert_eq!(loaded[0].size, Some(150));
