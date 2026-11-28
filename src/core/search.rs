@@ -201,25 +201,8 @@ impl SearchModeState {
     /// Replace entries directly (for zoxide mode where filtering is done externally)
     /// All entries are treated as matched, preserving their order.
     pub fn replace_entries(&mut self, entries: Vec<SearchEntry>) {
-        // Recreate nucleo with empty pattern so all entries match
-        let config = Config::DEFAULT.match_paths();
-        self.nucleo = Nucleo::new(config, Arc::new(|| {}), None, 1);
-        self.injector = self.nucleo.injector();
-        self.all_files.clear();
-
-        // Inject all entries
-        for entry in entries {
-            self.inject_entry(entry);
-        }
-
-        // Clear the pattern so all entries match
-        self.nucleo
-            .pattern
-            .reparse(0, "", CaseMatching::Ignore, Normalization::Smart, false);
-
-        // Tick to process
-        self.nucleo.tick(10);
-
+        debug_assert!(self.preserve_order);
+        self.all_files = entries;
         self.selected = 0;
         self.scroll_offset = 0;
     }
@@ -310,7 +293,11 @@ impl SearchModeState {
 
     /// Get the number of matched results
     pub fn matched_count(&self) -> u32 {
-        self.nucleo.snapshot().matched_item_count()
+        if self.preserve_order {
+            self.all_files.len() as u32
+        } else {
+            self.nucleo.snapshot().matched_item_count()
+        }
     }
 
     /// Move selection by delta, optionally wrapping around at boundaries
@@ -359,10 +346,7 @@ impl SearchModeState {
 
     /// Get the currently selected entry, if any
     pub fn selected_entry(&self) -> Option<&SearchEntry> {
-        let indices = self.get_matched_indices();
-        indices
-            .get(self.selected)
-            .map(|&idx| &self.all_files[idx as usize])
+        self.entry_at(self.selected)
     }
 
     /// Get the path of the currently selected entry
@@ -370,36 +354,55 @@ impl SearchModeState {
         self.selected_entry().map(|e| &e.path)
     }
 
-    /// Get all matched indices, optionally sorted by original order (for zoxide frecency)
-    fn get_matched_indices(&self) -> Vec<u32> {
-        let snapshot = self.nucleo.snapshot();
-        let count = snapshot.matched_item_count();
-
-        if self.preserve_order && !self.query.is_empty() {
-            // Collect all matched original indices and sort by original order (frecency)
-            let mut indices: Vec<u32> = (0..count)
-                .filter_map(|i| snapshot.get_matched_item(i).map(|item| *item.data))
-                .collect();
-            indices.sort_unstable(); // Sort by original index = frecency order
-            indices
+    fn entry_at(&self, rank: usize) -> Option<&SearchEntry> {
+        // zoxide filters and returns entries in frecency order itself.
+        if self.preserve_order {
+            self.all_files.get(rank)
         } else {
-            // Use nucleo's default ordering (by match score)
-            (0..count)
-                .filter_map(|i| snapshot.get_matched_item(i).map(|item| *item.data))
-                .collect()
+            let item = self
+                .nucleo
+                .snapshot()
+                .get_matched_item(rank.try_into().ok()?)?;
+            self.all_files.get(*item.data as usize)
         }
     }
 
-    /// Get visible results for rendering
     pub fn visible_results(&self) -> Vec<(usize, &SearchEntry)> {
-        let indices = self.get_matched_indices();
-        let count = indices.len();
-
         let start = self.scroll_offset;
-        let end = (start + self.results_height).min(count);
-
+        let end = start
+            .saturating_add(self.results_height)
+            .min(self.matched_count() as usize);
         (start..end)
-            .map(|i| (i, &self.all_files[indices[i] as usize]))
+            .filter_map(|i| self.entry_at(i).map(|entry| (i, entry)))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoxide_selection_and_viewport_follow_external_ranking() {
+        let entries = ["b", "a", "z"].map(|name| SearchEntry {
+            path: name.into(),
+            display: name.into(),
+            is_dir: true,
+            score: None,
+        });
+        let mut state = SearchModeState::new(".".into(), vec![], None, true, true, true);
+        state.set_preserve_order(true);
+        state.set_query("ranked externally".into());
+        state.replace_entries(entries.into());
+        state.set_selection(1, 1);
+        state.results_height = 2;
+        assert_eq!(state.matched_count(), 3);
+        assert_eq!(state.selected_entry().unwrap().display, "a");
+        let rows: Vec<_> = state
+            .visible_results()
+            .into_iter()
+            .map(|(_, entry)| entry.display.as_str())
+            .collect();
+        assert_eq!(rows, ["a", "z"]);
     }
 }

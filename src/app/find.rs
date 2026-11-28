@@ -4,13 +4,25 @@ use std::io;
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::core::image::load_image_async;
 use crate::core::preview::{load_preview, Preview};
 use crate::core::search::{SearchEntry, SearchModeState};
 use crate::fs;
 use crate::input::mode::Mode;
 
 use super::{App, LastSearch, NvimAction};
+
+fn rescan(state: &mut SearchModeState) -> (usize, bool) {
+    let (files, receiver) = fs::spawn_recursive_scan(
+        state.search_root.clone(),
+        state.show_hidden,
+        state.show_hidden,
+        state.use_gitignore,
+    );
+    let count = files.len();
+    let scanning = receiver.is_some();
+    state.set_scanner(files, receiver);
+    (count, scanning)
+}
 
 impl App {
     // Find mode methods
@@ -55,6 +67,7 @@ impl App {
             show_directories,
         ));
         self.mode = Mode::Find;
+        self.refresh_find_preview();
 
         // Show search root in status if different from cwd
         let root_display = if search_root != &self.cwd {
@@ -142,6 +155,7 @@ impl App {
         self.find_state = Some(state);
         self.zoxide_mode = true;
         self.mode = Mode::Find;
+        self.refresh_find_preview();
         self.set_status(format!("{} directories", dir_count));
     }
 
@@ -192,17 +206,7 @@ impl App {
         if let Some(ref mut state) = self.find_state {
             state.show_hidden = self.find_show_hidden;
 
-            // Rescan with new setting
-            let (initial_files, receiver) = fs::spawn_recursive_scan(
-                self.cwd.clone(),
-                state.show_hidden,
-                state.show_hidden,
-                state.use_gitignore,
-            );
-
-            let file_count = initial_files.len();
-            let scanning = receiver.is_some();
-            state.set_scanner(initial_files, receiver);
+            let (file_count, scanning) = rescan(state);
 
             let msg = if scanning {
                 if state.show_hidden {
@@ -234,17 +238,7 @@ impl App {
         if let Some(ref mut state) = self.find_state {
             state.use_gitignore = self.find_use_gitignore;
 
-            // Rescan with new setting
-            let (initial_files, receiver) = fs::spawn_recursive_scan(
-                self.cwd.clone(),
-                state.show_hidden,
-                state.show_hidden,
-                state.use_gitignore,
-            );
-
-            let file_count = initial_files.len();
-            let scanning = receiver.is_some();
-            state.set_scanner(initial_files, receiver);
+            let (file_count, scanning) = rescan(state);
 
             let msg = if scanning {
                 if state.use_gitignore {
@@ -277,17 +271,7 @@ impl App {
         if let Some(ref mut state) = self.find_state {
             state.show_directories = self.find_show_directories;
 
-            // Rescan with new setting
-            let (initial_files, receiver) = fs::spawn_recursive_scan(
-                state.search_root.clone(),
-                state.show_hidden,
-                state.show_hidden,
-                state.use_gitignore,
-            );
-
-            let file_count = initial_files.len();
-            let scanning = receiver.is_some();
-            state.set_scanner(initial_files, receiver);
+            let (file_count, scanning) = rescan(state);
 
             let msg = if scanning {
                 if state.show_directories {
@@ -497,17 +481,25 @@ impl App {
     /// Poll the background scanner and tick nucleo for matching.
     /// Returns true if there were updates.
     pub fn poll_find_scanner(&mut self) -> bool {
-        let (added, ticked, just_finished, count) = if let Some(ref mut state) = self.find_state {
-            let was_scanning = state.scanning;
-            let added = state.poll_scanner();
-            let ticked = state.tick(); // Process matches in parallel
-            let just_finished = was_scanning && !state.scanning;
-            (added, ticked, just_finished, state.all_files.len())
-        } else {
-            return false;
-        };
+        let (added, ticked, just_finished, count, selection_changed) =
+            if let Some(ref mut state) = self.find_state {
+                let previous = state.selected_path().cloned();
+                let was_scanning = state.scanning;
+                let added = state.poll_scanner();
+                let ticked = state.tick(); // Process matches in parallel
+                let just_finished = was_scanning && !state.scanning;
+                (
+                    added,
+                    ticked,
+                    just_finished,
+                    state.all_files.len(),
+                    previous.as_ref() != state.selected_path(),
+                )
+            } else {
+                return false;
+            };
 
-        if added || ticked {
+        if selection_changed {
             self.refresh_find_preview();
         }
 
@@ -553,7 +545,7 @@ impl App {
                 self.nvim_pick(NvimAction::Edit(path, None));
             } else if self.search_navigate_on_open {
                 // New behavior: exit find mode, navigate to file's directory, open file
-                let filename = path.file_name().map(|n| n.to_string_lossy().to_string());
+                let filename = path.file_name().map(ToOwned::to_owned);
                 let parent = path.parent().map(|p| p.to_path_buf());
                 // Don't quit in picker mode when navigating - we'll quit after opening the file
                 self.exit_find_mode_impl(false);
@@ -584,7 +576,7 @@ impl App {
 
         if let Some(path) = selected_path {
             // Get filename for cursor positioning
-            let filename = path.file_name().map(|n| n.to_string_lossy().to_string());
+            let filename = path.file_name().map(ToOwned::to_owned);
 
             // Determine target directory
             let target_dir = if path.is_dir() {
@@ -663,41 +655,19 @@ impl App {
         // Stop any playing audio when selection changes
         self.stop_audio_silent();
 
+        self.image_loader.cancel_pending();
         let show_hidden = self.find_show_hidden;
         let width = self.preview_width;
         let height = self.preview_height;
 
         if let Some(ref state) = self.find_state {
             if let Some(path) = state.selected_path() {
-                // Check if it's an image - load asynchronously with short wait
                 if crate::core::preview::is_image_file(path) {
-                    let path = path.clone();
-                    let rx = load_image_async(path.clone(), width as u16, height as u16);
-                    // Wait a short time for quick loads to avoid flicker
-                    match rx.recv_timeout(std::time::Duration::from_millis(16)) {
-                        Ok(result) if result.path == path => {
-                            // Loaded quickly, use immediately
-                            self.pending_image = None;
-                            if let Some(img) = result.image {
-                                self.preview = Preview::Image(img);
-                            } else {
-                                self.preview = Preview::None;
-                            }
-                        }
-                        Ok(_) => {
-                            self.pending_image = None;
-                            self.preview = Preview::None;
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            // Still loading, continue in background
-                            self.pending_image = Some((path, rx));
-                            self.preview = Preview::None;
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            self.pending_image = None;
-                            self.preview = Preview::None;
-                        }
-                    }
+                    let rx = self
+                        .image_loader
+                        .request(path.clone(), width as u16, height as u16);
+                    self.pending_image = Some((path.clone(), rx));
+                    self.preview = Preview::None;
                 } else {
                     self.pending_image = None;
                     let sort = if path.is_dir() {

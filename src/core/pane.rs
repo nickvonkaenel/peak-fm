@@ -56,8 +56,8 @@ impl Pane {
     fn ensure_visible(&mut self) {
         if self.cursor < self.scroll_offset {
             self.scroll_offset = self.cursor;
-        } else if self.cursor >= self.scroll_offset + self.height {
-            self.scroll_offset = self.cursor.saturating_sub(self.height - 1);
+        } else if self.cursor >= self.scroll_offset.saturating_add(self.height) {
+            self.scroll_offset = self.cursor.saturating_sub(self.height.saturating_sub(1));
         }
     }
 
@@ -71,7 +71,7 @@ impl Pane {
                 // For volumes, the text IS the full path
                 PathBuf::from(&line.text)
             } else {
-                self.buffer.path.join(&line.text)
+                self.buffer.path.join(line.filename())
             }
         })
     }

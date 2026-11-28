@@ -426,7 +426,16 @@ pub(super) fn render_grep_mode(frame: &mut Frame, area: Rect, app: &mut App) {
         .map(|s| s.matches.len())
         .unwrap_or(0);
     let results_block = Block::default()
-        .title(format!(" Matches ({}) ", match_count))
+        .title(
+            match app
+                .grep_state
+                .as_ref()
+                .and_then(|state| state.error.as_deref())
+            {
+                Some(error) => format!(" rg: {} ", error.lines().last().unwrap_or(error)),
+                None => format!(" Matches ({match_count}) "),
+            },
+        )
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Blue));
 

@@ -4,10 +4,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::core::FsOperation;
+use crate::core::{entry::FileIdentity, FsOperation};
 #[cfg(not(test))]
 use crate::paths::APP_DIR_NAME;
-use crate::paths::{TRASH_INDEX_FILE_NAME, TRASH_LOCK_FILE_NAME};
+use crate::paths::{
+    COPY_STAGING_PREFIX, MOVE_STAGING_PREFIX, TRASH_INDEX_FILE_NAME, TRASH_LOCK_FILE_NAME,
+};
 
 /// Name of the hidden bookkeeping file inside the trash that maps each trashed
 /// entry to the absolute path it was deleted from, so it can be restored.
@@ -204,19 +206,9 @@ fn is_protected_path_str(path: &Path) -> bool {
 
 /// Check if a path contains dangerous traversal patterns
 fn has_path_traversal(path: &Path) -> bool {
-    let path_str = path.to_string_lossy();
-
-    // Check for parent directory traversal
-    if path_str.contains("..") {
-        return true;
-    }
-
-    // Check for null bytes (could be used to bypass checks)
-    if path_str.contains('\0') {
-        return true;
-    }
-
-    false
+    path.components()
+        .any(|part| part == std::path::Component::ParentDir)
+        || path.as_os_str().as_encoded_bytes().contains(&0)
 }
 
 /// Check if path is a symlink
@@ -226,23 +218,167 @@ fn is_symlink(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Rename without allowing a concurrent creator to lose its destination.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn rename_new(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let src_c = CString::new(src.as_os_str().as_bytes())?;
+    let dst_c = CString::new(dst.as_os_str().as_bytes())?;
+    // SAFETY: both pointers refer to live, NUL-terminated pathnames.
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(src_c.as_ptr(), dst_c.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            src_c.as_ptr(),
+            libc::AT_FDCWD,
+            dst_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error().is_some_and(|code| {
+        [libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+            || (code == libc::EINVAL && src.symlink_metadata().is_ok_and(|meta| !meta.is_dir()))
+    }) {
+        return rename_by_linking(src, dst);
+    }
+    Err(error)
+}
+
+#[cfg(windows)]
+fn rename_new(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::PCWSTR,
+        Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS},
+    };
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>()
+    };
+    let src = wide(src);
+    let dst = wide(dst);
+    // SAFETY: both pointers refer to live, terminated UTF-16 pathnames.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(src.as_ptr()),
+            PCWSTR(dst.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+    .map_err(|error| io::Error::from_raw_os_error(error.code().0 & 0xffff))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn rename_new(src: &Path, dst: &Path) -> io::Result<()> {
+    rename_by_linking(src, dst)
+}
+
+#[cfg(not(windows))]
+fn rename_by_linking(src: &Path, dst: &Path) -> io::Result<()> {
+    let metadata = src.symlink_metadata()?;
+    if metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "filesystem does not support a no-overwrite directory rename",
+        ));
+    }
+    let publish_link = |from: &Path, to: &Path| {
+        if metadata.is_symlink() {
+            copy_symlink(from, to)
+        } else {
+            fs::hard_link(from, to)
+        }
+    };
+    retire_and_publish(
+        src,
+        dst,
+        None,
+        FileIdentity::from_metadata(&metadata),
+        |original| publish_link(original, dst),
+        |original| publish_link(original, src),
+    )
+}
+
 /// Move a file or directory, falling back to copy + delete for cross-device
 /// moves (external drives, different filesystems).
 fn move_path(src: &Path, dst: &Path) -> io::Result<()> {
-    match fs::rename(src, dst) {
+    match rename_new(src, dst) {
         Ok(()) => Ok(()),
-        Err(e) if is_cross_device_error(&e) => {
-            if src.is_dir() {
-                copy_dir_recursive(src, dst)?;
-                fs::remove_dir_all(src)?;
-            } else {
-                fs::copy(src, dst)?;
-                fs::remove_file(src)?;
-            }
-            Ok(())
-        }
+        Err(e) if is_cross_device_error(&e) => move_across_devices(src, dst),
         Err(e) => Err(e),
     }
+}
+
+fn move_across_devices(src: &Path, dst: &Path) -> io::Result<()> {
+    let identity = FileIdentity::from_metadata(&src.symlink_metadata()?);
+    let staged = stage_copy(src, dst)?;
+    let staged_entry = staged.path().join("entry");
+    retire_and_publish(
+        src,
+        dst,
+        Some(&staged_entry),
+        identity,
+        |_| rename_new(&staged_entry, dst),
+        |original| rename_new(original, src),
+    )
+}
+
+fn retire_and_publish(
+    src: &Path,
+    dst: &Path,
+    staged_entry: Option<&Path>,
+    identity: Option<FileIdentity>,
+    publish: impl FnOnce(&Path) -> io::Result<()>,
+    restore: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let source_parent = src
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let retired = tempfile::Builder::new()
+        .prefix(MOVE_STAGING_PREFIX)
+        .tempdir_in(source_parent)?;
+    let original = retired.path().join("entry");
+    let recovery = serde_json::json!({
+        "source": encode_origin(&absolute_path(src)),
+        "destination": encode_origin(&absolute_path(dst)),
+        "staged_copy": staged_entry.map(|path| encode_origin(&absolute_path(path))),
+    });
+    let marker = fs::File::create_new(retired.path().join("recovery.json"))?;
+    serde_json::to_writer(&marker, &recovery)?;
+    marker.sync_all()?;
+    drop(marker);
+    // Only this operation owns the staging directory. Moving the original here
+    // reserves an intact rollback copy before any destination is published.
+    fs::rename(src, &original)?;
+    let published = original.symlink_metadata().and_then(|metadata| {
+        if FileIdentity::from_metadata(&metadata) != identity {
+            return Err(io::Error::other("source was replaced before the move"));
+        }
+        publish(&original)
+    });
+    if let Err(publish_error) = published {
+        if let Err(restore_error) = restore(&original) {
+            let preserved = retired.keep().join("entry");
+            return Err(io::Error::other(format!("could not publish move ({publish_error}) or restore the original name ({restore_error}); original preserved at {}", preserved.display())));
+        }
+        return Err(publish_error);
+    }
+    // Keep the manifest if the original bytes cannot be fully removed.
+    if original.symlink_metadata().is_ok() && remove_trash_entry(&original).is_err() {
+        let _ = retired.keep();
+    }
+    Ok(())
 }
 
 /// Move a file/directory to trash instead of deleting
@@ -268,16 +404,24 @@ fn move_to_trash(path: &Path) -> io::Result<()> {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "unknown".to_string());
 
-        let trash_name = format!("{}-{}_{}", timestamp, nonce, file_name);
+        let mut trash_name = format!("{}-{}_", timestamp, nonce);
+        for ch in file_name.chars() {
+            if trash_name.len() + ch.len_utf8() > 255 {
+                break;
+            }
+            trash_name.push(ch);
+        }
         let trash_path = trash.join(&trash_name);
-        move_path(path, &trash_path)?;
-
-        // Remember where this came from so it can be restored later.
-        // Best-effort: a failure to update the index must not fail a move that
-        // has already succeeded.
+        // Persist the original path first: a failed index write must not turn
+        // a long or non-Unicode filename into an unidentifiable trash entry.
         let mut index = load_trash_index();
-        index.insert(trash_name, original.to_string_lossy().to_string());
-        let _ = save_trash_index(&index);
+        index.insert(trash_name.clone(), encode_origin(&original));
+        save_trash_index(&index)?;
+        if let Err(error) = move_path(path, &trash_path) {
+            index.remove(&trash_name);
+            let _ = save_trash_index(&index);
+            return Err(error);
+        }
         Ok(())
     })
 }
@@ -325,6 +469,62 @@ fn with_trash_index_lock<T>(operation: impl FnOnce() -> io::Result<T>) -> io::Re
 /// Load the trash origin index (trash entry name -> original absolute path).
 /// Any error is treated as an empty index — the index is an optimization, not
 /// a source of truth.
+fn encode_origin(path: &Path) -> String {
+    #[cfg(unix)]
+    if path.to_str().is_none() {
+        use base64::Engine;
+        use std::os::unix::ffi::OsStrExt;
+        return format!(
+            "unix-bytes:{}",
+            base64::engine::general_purpose::STANDARD.encode(path.as_os_str().as_bytes())
+        );
+    }
+    #[cfg(windows)]
+    if path.to_str().is_none() {
+        use base64::Engine;
+        use std::os::windows::ffi::OsStrExt;
+        let bytes: Vec<_> = path
+            .as_os_str()
+            .encode_wide()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        return format!(
+            "windows-wide:{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        );
+    }
+    path.to_string_lossy().into_owned()
+}
+
+fn decode_origin(origin: &str) -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    if let Some(encoded) = origin.strip_prefix("unix-bytes:") {
+        use base64::Engine;
+        use std::os::unix::ffi::OsStringExt;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(io::Error::other)?;
+        return Ok(std::ffi::OsString::from_vec(bytes).into());
+    }
+    #[cfg(windows)]
+    if let Some(encoded) = origin.strip_prefix("windows-wide:") {
+        use base64::Engine;
+        use std::os::windows::ffi::OsStringExt;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(io::Error::other)?;
+        if bytes.len() % 2 != 0 {
+            return Err(io::Error::other("invalid Windows origin path"));
+        }
+        let units: Vec<_> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return Ok(std::ffi::OsString::from_wide(&units).into());
+    }
+    Ok(origin.into())
+}
+
 fn load_trash_index() -> HashMap<String, String> {
     trash_index_path()
         .ok()
@@ -365,27 +565,30 @@ fn strip_trash_prefix(name: &str) -> String {
 /// before the extension until an unused path is found, so restoring never
 /// clobbers an existing file.
 fn unique_destination(target: &Path) -> PathBuf {
-    if !target.exists() {
+    if target.symlink_metadata().is_err() {
         return target.to_path_buf();
     }
     let parent = target.parent().map(Path::to_path_buf).unwrap_or_default();
-    let stem = target
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let ext = target.extension().map(|e| e.to_string_lossy().to_string());
+    let stem = target.file_stem().unwrap_or_default();
     for n in 1..10_000 {
         let suffix = if n == 1 {
-            " (restored)".to_string()
+            " (restored)".to_owned()
         } else {
-            format!(" (restored {})", n)
+            format!(" (restored {n})")
         };
-        let name = match &ext {
-            Some(ext) => format!("{}{}.{}", stem, suffix, ext),
-            None => format!("{}{}", stem, suffix),
-        };
+        let mut name = stem.to_os_string();
+        name.push(&suffix);
+        if let Some(ext) = target.extension() {
+            name.push(".");
+            name.push(ext);
+        }
+        if name.as_encoded_bytes().len() > 255 {
+            // An occupied maximum-length name cannot take a suffix. Use a short
+            // alternative instead of turning a valid restore into ENAMETOOLONG.
+            name = format!("restored-{n}").into();
+        }
         let candidate = parent.join(name);
-        if !candidate.exists() {
+        if candidate.symlink_metadata().is_err() {
             return candidate;
         }
     }
@@ -396,6 +599,15 @@ fn unique_destination(target: &Path) -> PathBuf {
 /// when the origin is unknown — e.g. files trashed before origins were
 /// recorded). Returns the path the entry was restored to.
 pub fn restore_from_trash(entry: &Path, fallback_dir: &Path) -> io::Result<PathBuf> {
+    let parent = entry
+        .parent()
+        .ok_or_else(|| io::Error::other("invalid trash entry"))?;
+    if parent.canonicalize()? != trash_dir()?.canonicalize()? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "entry is outside trash",
+        ));
+    }
     let trash_name = entry
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -414,7 +626,7 @@ pub fn restore_from_trash(entry: &Path, fallback_dir: &Path) -> io::Result<PathB
     with_trash_index_lock(|| {
         let mut index = load_trash_index();
         let target = match index.get(&trash_name) {
-            Some(orig) => PathBuf::from(orig),
+            Some(orig) => decode_origin(orig)?,
             None => fallback_dir.join(strip_trash_prefix(&trash_name)),
         };
 
@@ -508,19 +720,20 @@ pub fn validate_global_operations(ops: &[FsOperation]) -> Result<(), String> {
 
 /// Validate operations before applying them
 pub fn validate_operations(ops: &[FsOperation]) -> Result<(), String> {
-    // Collect all paths that will be deleted - these won't conflict with creates/copies
-    let pending_deletes: HashSet<PathBuf> = ops
-        .iter()
-        .filter_map(|op| {
-            if let FsOperation::Delete { path } = op {
-                Some(path.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-
+    let mut destinations = HashSet::new();
+    let mut rename_sources = HashSet::new();
+    let mut vacated = HashSet::new();
     for op in ops {
+        let dest = match op {
+            FsOperation::Create { path, .. } => Some(path),
+            FsOperation::Copy { to, .. } | FsOperation::Rename { to, .. } => Some(to),
+            FsOperation::Delete { .. } => None,
+        };
+        if let Some(dest) = dest {
+            if !destinations.insert(dest) {
+                return Err(format!("Multiple operations target '{}'", dest.display()));
+            }
+        }
         match op {
             FsOperation::Create { path, is_dir } => {
                 // Check for path traversal
@@ -528,13 +741,10 @@ pub fn validate_operations(ops: &[FsOperation]) -> Result<(), String> {
                     return Err("Cannot create: path contains invalid characters".to_string());
                 }
 
-                // Strip trailing slash for path checking
-                let check_path = path.to_string_lossy();
-                let check_path = check_path.trim_end_matches('/');
-                let check_path = Path::new(check_path);
+                let check_path: PathBuf = path.components().collect();
 
                 // Skip existence check if this path will be deleted first
-                if check_path.exists() && !pending_deletes.contains(check_path) {
+                if check_path.symlink_metadata().is_ok() && !vacated.contains(&check_path) {
                     let name = check_path
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
@@ -565,7 +775,7 @@ pub fn validate_operations(ops: &[FsOperation]) -> Result<(), String> {
                 if *is_dir {
                     if let (Ok(from_canon), Some(to_parent)) = (
                         from.canonicalize(),
-                        to.parent().and_then(|p| p.canonicalize().ok()),
+                        to.ancestors().skip(1).find_map(|p| p.canonicalize().ok()),
                     ) {
                         if to_parent.starts_with(&from_canon) {
                             return Err("Cannot copy directory into itself".to_string());
@@ -573,12 +783,10 @@ pub fn validate_operations(ops: &[FsOperation]) -> Result<(), String> {
                     }
                 }
 
-                let check_path = to.to_string_lossy();
-                let check_path = check_path.trim_end_matches('/');
-                let check_path = Path::new(check_path);
+                let check_path: PathBuf = to.components().collect();
 
                 // Skip existence check if this path will be deleted first
-                if check_path.exists() && !pending_deletes.contains(check_path) {
+                if check_path.symlink_metadata().is_ok() && !vacated.contains(&check_path) {
                     let name = check_path
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
@@ -607,6 +815,10 @@ pub fn validate_operations(ops: &[FsOperation]) -> Result<(), String> {
                     );
                 }
 
+                if !rename_sources.insert(from) {
+                    return Err(format!("Multiple moves use source '{}'", from.display()));
+                }
+
                 // Check if source is a symlink pointing to a protected path
                 if is_symlink(from) {
                     if let Ok(target) = fs::read_link(from) {
@@ -619,7 +831,8 @@ pub fn validate_operations(ops: &[FsOperation]) -> Result<(), String> {
                 }
 
                 // Skip existence check if this path will be deleted first
-                if to.exists() && !pending_deletes.contains(to) {
+                let check_path: PathBuf = to.components().collect();
+                if check_path.symlink_metadata().is_ok() && !vacated.contains(&check_path) {
                     let name = to
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
@@ -636,6 +849,12 @@ pub fn validate_operations(ops: &[FsOperation]) -> Result<(), String> {
                     return Err(format!("Cannot delete '{}': protected system path", name));
                 }
             }
+        }
+        match op {
+            FsOperation::Delete { path } | FsOperation::Rename { from: path, .. } => {
+                vacated.insert(path);
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -659,13 +878,14 @@ pub fn apply_operations(ops: &[FsOperation]) -> io::Result<()> {
                 }
             }
             FsOperation::Rename { from, to } => {
+                let to: PathBuf = to.components().collect();
                 // Create parent directory if it doesn't exist
                 if let Some(parent) = to.parent() {
                     if !parent.as_os_str().is_empty() && !parent.exists() {
                         fs::create_dir_all(parent)?;
                     }
                 }
-                if let Err(e) = fs::rename(from, to) {
+                if let Err(e) = move_path(from, &to) {
                     let name = from.file_name().and_then(|n| n.to_str()).unwrap_or("file");
                     return Err(io::Error::new(
                         e.kind(),
@@ -674,36 +894,30 @@ pub fn apply_operations(ops: &[FsOperation]) -> io::Result<()> {
                 }
             }
             FsOperation::Create { path, is_dir } => {
-                // Strip trailing slash for actual path operations
-                let clean_path = path.to_string_lossy();
-                let clean_path = clean_path.trim_end_matches('/');
-                let clean_path = Path::new(clean_path);
-
-                let result = if *is_dir {
-                    fs::create_dir_all(clean_path)
-                } else {
-                    if let Some(parent) = clean_path.parent() {
-                        if !parent.as_os_str().is_empty() {
-                            fs::create_dir_all(parent)?;
-                        }
+                let path: PathBuf = path.components().collect();
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
                     }
-                    fs::File::create(clean_path).map(|_| ())
+                }
+                let result = if *is_dir {
+                    fs::create_dir(&path)
+                } else {
+                    fs::File::create_new(&path).map(|_| ())
                 };
 
                 if let Err(e) = result {
-                    let name = clean_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("file");
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
                     return Err(io::Error::new(
                         e.kind(),
                         format_file_error("create", name, &e),
                     ));
                 }
             }
-            FsOperation::Copy { from, to, is_dir } => {
+            FsOperation::Copy { from, to, .. } => {
+                let to: PathBuf = to.components().collect();
                 // Skip if source and destination are the same (prevents data loss)
-                if from == to {
+                if from == &to {
                     continue;
                 }
                 // Also check canonical paths to catch symlink/relative path cases
@@ -713,20 +927,7 @@ pub fn apply_operations(ops: &[FsOperation]) -> io::Result<()> {
                     }
                 }
 
-                let clean_to = to.to_string_lossy();
-                let clean_to = clean_to.trim_end_matches('/');
-                let clean_to = Path::new(clean_to);
-
-                let result = if *is_dir {
-                    copy_dir_recursive(from, clean_to)
-                } else {
-                    if let Some(parent) = clean_to.parent() {
-                        if !parent.as_os_str().is_empty() {
-                            fs::create_dir_all(parent)?;
-                        }
-                    }
-                    fs::copy(from, clean_to).map(|_| ())
-                };
+                let result = copy_new(from, &to);
 
                 if let Err(e) = result {
                     let name = from.file_name().and_then(|n| n.to_str()).unwrap_or("file");
@@ -830,8 +1031,9 @@ fn remove_trash_entry(path: &Path) -> io::Result<()> {
         // Windows distinguishes file vs directory symlinks.
         #[cfg(windows)]
         {
+            use std::os::windows::fs::FileTypeExt;
             let meta = path.symlink_metadata()?;
-            if meta.is_dir() {
+            if meta.file_type().is_symlink_dir() {
                 return fs::remove_dir(path);
             } else {
                 return fs::remove_file(path);
@@ -849,18 +1051,10 @@ fn remove_trash_entry(path: &Path) -> io::Result<()> {
 
 /// Check if a path is inside the trash directory
 fn is_in_trash(path: &Path) -> bool {
-    if let Ok(trash) = trash_dir() {
-        if let Ok(canonical_path) = path.canonicalize() {
-            if let Ok(canonical_trash) = trash.canonicalize() {
-                return canonical_path.starts_with(&canonical_trash);
-            }
-        }
-        // Fallback: check string prefix
-        let path_str = path.to_string_lossy();
-        let trash_str = trash.to_string_lossy();
-        return path_str.starts_with(trash_str.as_ref());
-    }
-    false
+    path.parent()
+        .and_then(|p| p.canonicalize().ok())
+        .zip(trash_dir().and_then(|t| t.canonicalize()).ok())
+        .is_some_and(|(parent, trash)| parent.starts_with(trash))
 }
 
 /// Empty the trash directory
@@ -895,6 +1089,83 @@ pub fn empty_trash() -> io::Result<usize> {
     })
 }
 
+fn copy_symlink(src: &Path, dst: &Path) -> io::Result<()> {
+    let target = fs::read_link(src)?;
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, dst);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{symlink_dir, symlink_file, FileTypeExt};
+        if src.symlink_metadata()?.file_type().is_symlink_dir() {
+            symlink_dir(target, dst)
+        } else {
+            symlink_file(target, dst)
+        }
+    }
+}
+
+fn copy_new(src: &Path, dst: &Path) -> io::Result<()> {
+    let staged = stage_copy(src, dst)?;
+    rename_new(&staged.path().join("entry"), dst)
+}
+
+fn stage_copy(src: &Path, dst: &Path) -> io::Result<tempfile::TempDir> {
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let staging = tempfile::Builder::new()
+        .prefix(COPY_STAGING_PREFIX)
+        .tempdir_in(parent)?;
+    let dst = staging.path().join("entry");
+    let meta = src.symlink_metadata()?;
+    if meta.is_symlink() {
+        copy_symlink(src, &dst)?;
+    } else if meta.is_dir() {
+        fs::create_dir(&dst)?;
+        copy_dir_recursive(src, &dst)?;
+    } else {
+        copy_regular_file_new(src, &dst, &meta)?;
+    }
+    Ok(staging)
+}
+
+fn copy_regular_file_new(src: &Path, dst: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source is not a regular file",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    let mut source = options.open(src)?;
+    let opened = source.metadata()?;
+    if !opened.is_file()
+        || FileIdentity::from_metadata(&opened) != FileIdentity::from_metadata(metadata)
+    {
+        return Err(io::Error::other(
+            "copy source changed before it could be opened",
+        ));
+    }
+    let mut destination = fs::File::create_new(dst)?;
+    // Write through the same handle that claimed the destination name.
+    io::copy(&mut source, &mut destination)?;
+    destination.set_permissions(metadata.permissions())
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     let mut visited = HashSet::new();
     copy_dir_recursive_impl(src, dst, &mut visited, 0)
@@ -919,35 +1190,20 @@ fn copy_dir_recursive_impl(
     }
     visited.insert(canonical);
 
-    fs::create_dir_all(dst)?;
-
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
 
         // Handle symlinks specially
-        if is_symlink(&src_path) {
-            // Copy symlinks as symlinks (preserve the link)
-            #[cfg(unix)]
-            {
-                let target = fs::read_link(&src_path)?;
-                std::os::unix::fs::symlink(&target, &dst_path)?;
-            }
-            #[cfg(windows)]
-            {
-                let target = fs::read_link(&src_path)?;
-                let meta = src_path.symlink_metadata()?;
-                if meta.is_dir() {
-                    std::os::windows::fs::symlink_dir(&target, &dst_path)?;
-                } else {
-                    std::os::windows::fs::symlink_file(&target, &dst_path)?;
-                }
-            }
-        } else if src_path.is_dir() {
+        let meta = entry.metadata()?;
+        if meta.is_symlink() {
+            copy_symlink(&src_path, &dst_path)?;
+        } else if meta.is_dir() {
+            fs::create_dir(&dst_path)?;
             copy_dir_recursive_impl(&src_path, &dst_path, visited, depth + 1)?;
         } else {
-            fs::copy(&src_path, &dst_path)?;
+            copy_regular_file_new(&src_path, &dst_path, &meta)?;
         }
     }
     Ok(())
@@ -1139,6 +1395,81 @@ mod tests {
         assert!(src.exists());
         assert!(dst.exists());
         assert_eq!(fs::read_to_string(&dst).unwrap(), "content");
+    }
+
+    #[test]
+    fn cross_volume_fallback_restores_source_if_destination_is_occupied() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source.txt");
+        let destination = temp.path().join("destination.txt");
+        fs::write(&source, "original").unwrap();
+        fs::write(&destination, "pre-existing").unwrap();
+
+        assert!(move_across_devices(&source, &destination).is_err());
+        assert_eq!(fs::read_to_string(&source).unwrap(), "original");
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "pre-existing");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn link_fallback_restores_source_on_conflict_then_renames_cleanly() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source.txt");
+        let destination = temp.path().join("destination.txt");
+        fs::write(&source, "original").unwrap();
+        fs::write(&destination, "occupied").unwrap();
+        assert_eq!(
+            rename_by_linking(&source, &destination).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), "original");
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "occupied");
+        fs::remove_file(&destination).unwrap();
+        rename_by_linking(&source, &destination).unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "original");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn trailing_separator_does_not_hide_an_occupied_destination() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("occupied.txt");
+        fs::write(&path, "preserve").unwrap();
+        let mut with_separator = path.clone().into_os_string();
+        with_separator.push(std::path::MAIN_SEPARATOR_STR);
+        let ops = [FsOperation::Create {
+            path: with_separator.into(),
+            is_dir: false,
+        }];
+        assert!(validate_operations(&ops).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "preserve");
+        fs::remove_file(&path).unwrap();
+        apply_operations(&ops).unwrap();
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn copy_precedes_deletion_of_its_source() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("original.txt");
+        let destination = temp.path().join("copy.txt");
+        fs::write(&source, "preserve").unwrap();
+        let mut ops = vec![
+            FsOperation::Delete {
+                path: source.clone(),
+            },
+            FsOperation::Copy {
+                from: source.clone(),
+                to: destination.clone(),
+                is_dir: false,
+            },
+        ];
+        crate::core::topological_sort(&mut ops);
+        apply_operations(&ops).unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::read_to_string(destination).unwrap(), "preserve");
     }
 
     #[test]
@@ -1680,6 +2011,81 @@ mod tests {
     }
 
     // ============ Trash restore tests ============
+
+    #[test]
+    fn restore_rejects_live_files_outside_trash() {
+        let root = TempDir::new().unwrap();
+        let live = root.path().join("live");
+        fs::write(&live, b"data").unwrap();
+        assert!(restore_from_trash(&live, root.path()).is_err());
+        assert_eq!(fs::read(live).unwrap(), b"data");
+    }
+
+    #[test]
+    fn long_filename_survives_trash_round_trip() {
+        let root = TempDir::new().unwrap();
+        let original = root.path().join("a".repeat(255));
+        fs::write(&original, b"data").unwrap();
+        move_to_trash(&original).unwrap();
+        let trash = trash_dir().unwrap();
+        let name = load_trash_index()
+            .into_iter()
+            .find(|(_, origin)| decode_origin(origin).unwrap() == original)
+            .unwrap()
+            .0;
+        assert_eq!(
+            restore_from_trash(&trash.join(name), root.path()).unwrap(),
+            original
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_paths_round_trip_through_trash_index() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/some/invalid-\xff"));
+        assert_eq!(decode_origin(&encode_origin(path)).unwrap(), path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_preserves_top_level_link_and_trashed_links_keep_origins() {
+        use std::os::unix::fs::symlink;
+        let root = TempDir::new().unwrap();
+        let trash = trash_dir().unwrap();
+        let target = trash.join("target");
+        fs::write(&target, b"untouched").unwrap();
+        let link = root.path().join("link");
+        symlink(&target, &link).unwrap();
+        let copy = root.path().join("copy");
+        copy_new(&link, &copy).unwrap();
+        assert_eq!(fs::read_link(&copy).unwrap(), target);
+        delete_path(&link).unwrap();
+        let name = load_trash_index()
+            .into_iter()
+            .find(|(_, origin)| decode_origin(origin).unwrap() == link)
+            .unwrap()
+            .0;
+        restore_from_trash(&trash.join(name), root.path()).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(fs::read(target).unwrap(), b"untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_preserves_a_dangling_destination_link() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("link");
+        let absent = root.path().join("absent");
+        std::os::unix::fs::symlink(&absent, &path).unwrap();
+        assert!(apply_operations(&[FsOperation::Create {
+            path: path.clone(),
+            is_dir: false
+        }])
+        .is_err());
+        assert!(path.is_symlink());
+        assert!(!absent.exists());
+    }
 
     #[test]
     fn strip_trash_prefix_removes_timestamp() {

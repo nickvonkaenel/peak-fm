@@ -8,8 +8,11 @@ use std::time::{Duration, Instant};
 use ignore::{WalkBuilder, WalkState};
 
 use crate::core::search::SearchEntry;
-use crate::core::{Entry, EntryId, EntryKind, SortOption};
-use crate::paths::{IGNORE_FILE_NAME, TRASH_INDEX_FILE_NAME, TRASH_LOCK_FILE_NAME};
+use crate::core::{Entry, EntryId, EntryKind};
+use crate::paths::{
+    COPY_STAGING_PREFIX, IGNORE_FILE_NAME, MOVE_STAGING_PREFIX, TRASH_INDEX_FILE_NAME,
+    TRASH_LOCK_FILE_NAME,
+};
 
 const MAX_SEARCH_DEPTH: usize = 10;
 
@@ -41,7 +44,8 @@ pub fn read_dir_filtered(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry
         let metadata = entry.metadata()?;
         let file_type = entry.file_type()?;
 
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let filename = entry.file_name();
+        let name = filename.to_string_lossy().into_owned();
 
         if is_internal_bookkeeping_name(&name) {
             continue;
@@ -62,7 +66,8 @@ pub fn read_dir_filtered(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry
         };
 
         entries.push(Entry {
-            id: EntryId::new(),
+            id: EntryId::scanned(&metadata),
+            native_name: filename.to_str().is_none().then_some(filename),
             name,
             kind,
             size: Some(metadata.len()),
@@ -70,11 +75,6 @@ pub fn read_dir_filtered(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry
             mode: get_mode(&metadata),
         });
     }
-
-    // Sort: directories first, then case-insensitively by name. SortOption
-    // lowercases each name once up front instead of allocating two fresh
-    // lowercase Strings on every comparison.
-    SortOption::Name.sort_entries(&mut entries);
 
     Ok(entries)
 }
@@ -115,6 +115,13 @@ pub fn spawn_recursive_scan(
             .max_depth(Some(MAX_SEARCH_DEPTH));
         builder.add_custom_ignore_filename(IGNORE_FILE_NAME);
         builder.add_custom_ignore_filename(".ignore");
+        builder.filter_entry(|entry| {
+            entry.file_name().to_str().is_none_or(|name| {
+                !is_internal_bookkeeping_name(name)
+                    && !name.starts_with(COPY_STAGING_PREFIX)
+                    && !name.starts_with(MOVE_STAGING_PREFIX)
+            })
+        });
 
         // Use available CPU cores for parallel I/O
         let num_threads = std::thread::available_parallelism()

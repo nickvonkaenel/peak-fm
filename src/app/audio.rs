@@ -95,9 +95,16 @@ impl ParsedQuery {
     }
 }
 
+type FileStamp = (std::time::SystemTime, u64);
+
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let stat = std::fs::metadata(path).ok()?;
+    Some((stat.modified().ok()?, stat.len()))
+}
+
 enum PreviewResult {
-    Metadata(Option<Metadata>),
-    Waveform(WaveformData),
+    Metadata(Option<Metadata>, Option<FileStamp>),
+    Waveform(Result<WaveformData, String>),
 }
 
 // Keep at most one running job and one replaceable request per preview lane.
@@ -105,6 +112,7 @@ enum PreviewResult {
 #[derive(Default)]
 struct PreviewLoader {
     target: Option<PathBuf>,
+    stamp: Option<FileStamp>,
     waveform: bool,
     pending: bool,
     running: Option<(Arc<AtomicBool>, Receiver<PreviewResult>)>,
@@ -112,13 +120,20 @@ struct PreviewLoader {
 
 impl PreviewLoader {
     fn request(&mut self, target: Option<PathBuf>, waveform: bool) -> bool {
-        if self.target == target && self.waveform == waveform {
+        if self.target == target
+            && self.waveform == waveform
+            && (!waveform
+                || self.pending
+                || self.running.is_some()
+                || target.as_deref().and_then(file_stamp) == self.stamp)
+        {
             return false;
         }
         if let Some((cancel, _)) = &self.running {
             cancel.store(true, Ordering::Relaxed);
         }
         self.pending = target.is_some();
+        self.stamp = None;
         self.target = target;
         self.waveform = waveform;
         true
@@ -128,7 +143,12 @@ impl PreviewLoader {
         if let Some((cancel, rx)) = &self.running {
             loop {
                 match rx.try_recv() {
-                    Ok(result) if !cancel.load(Ordering::Relaxed) => apply(result),
+                    Ok(result) if !cancel.load(Ordering::Relaxed) => {
+                        if let PreviewResult::Metadata(_, stamp) = &result {
+                            self.stamp = *stamp;
+                        }
+                        apply(result);
+                    }
                     Ok(_) => (),
                     Err(std::sync::mpsc::TryRecvError::Empty) => return,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
@@ -147,14 +167,18 @@ impl PreviewLoader {
         let (tx, rx) = channel();
         self.running = Some((cancel.clone(), rx));
         std::thread::spawn(move || {
+            let stamp = if waveform { file_stamp(&path) } else { None };
             let meta = Metadata::from_file(&path).ok();
-            if tx.send(PreviewResult::Metadata(meta)).is_err() || cancel.load(Ordering::Relaxed) {
+            if tx.send(PreviewResult::Metadata(meta, stamp)).is_err()
+                || cancel.load(Ordering::Relaxed)
+            {
                 return;
             }
             if waveform {
-                if let Ok(data) = WaveformData::generate_with_cache(&path, 400, &cancel) {
-                    let _ = tx.send(PreviewResult::Waveform(data));
-                }
+                let result = WaveformData::generate_with_cache(&path, 400, &|| {
+                    cancel.load(Ordering::Relaxed)
+                });
+                let _ = tx.send(PreviewResult::Waveform(result));
             }
         });
     }
@@ -514,30 +538,40 @@ impl AudioModeState {
 
     /// Poll for waveform generation results
     pub fn poll_waveform(&mut self) {
+        if let Some(player) = &self.player {
+            if let Err(err) = player.poll_seek() {
+                self.set_status(format!("Seek failed: {err}"));
+            }
+        }
         if self.autoplay_due.is_some_and(|due| Instant::now() >= due) {
             self.play_selected();
         }
         let selected_is_preview =
             self.selected_file().map(|f| &f.path) == self.preview.target.as_ref();
+        let mut preview_error = None;
         let mut volume_changed = false;
         self.preview.poll(|result| match result {
-            PreviewResult::Metadata(meta) => {
+            PreviewResult::Metadata(meta, _) => {
                 if selected_is_preview {
                     self.selected_metadata.clone_from(&meta);
                 }
                 self.current_metadata = meta;
             }
-            PreviewResult::Waveform(waveform) => {
+            PreviewResult::Waveform(Err(err)) => preview_error = Some(err),
+            PreviewResult::Waveform(Ok(waveform)) => {
                 self.normalize_gain = waveform.calculate_normalize_gain(10.0_f32.powf(-1.0 / 20.0));
                 self.current_waveform = Some(waveform);
                 volume_changed = true;
             }
         });
+        if let Some(err) = preview_error {
+            self.set_status(format!("Waveform unavailable: {err}"));
+        }
         if volume_changed {
             self.update_volume();
         }
         self.selection_info.poll(|result| {
-            if let PreviewResult::Metadata(meta) = result {
+            if let PreviewResult::Metadata(meta, _) = result {
                 self.selected_metadata = meta;
             }
         });
@@ -920,60 +954,12 @@ impl AudioModeState {
             // Convert semitones to ratio: 2^(semitones/12)
             let ratio = 2.0_f32.powf(self.pitch_semitones / 12.0);
 
-            // If playing or paused, restart playback immediately to apply pitch
-            if player.is_playing() || player.is_paused() {
-                let was_playing = player.is_playing();
-
-                // Get current content position BEFORE pausing
-                let content_position = player.get_position();
-
-                // Pause to freeze position (prevents position from advancing during restart)
-                if was_playing {
-                    player.pause();
-                }
-
-                // Update pitch
-                player.set_pitch(ratio);
-
-                // Get original file duration and clamp to avoid seeking past the end
-                let original_duration = if let Some(waveform) = &self.current_waveform {
-                    waveform
-                        .duration
-                        .or_else(|| self.current_metadata.as_ref().and_then(|m| m.duration))
-                } else if let Some(metadata) = &self.current_metadata {
-                    metadata.duration
-                } else {
-                    None
-                };
-
-                let safe_position = if let Some(original_duration) = original_duration {
-                    // Cap at 99% of original duration to avoid edge cases
-                    let max_position =
-                        Duration::from_secs_f32(original_duration.as_secs_f32() * 0.99);
-                    if content_position > max_position {
-                        max_position
-                    } else {
-                        content_position
-                    }
-                } else {
-                    content_position
-                };
-
-                // Restart playback at the content position
-                if let Some(file) = player.current_file() {
-                    // Ignore errors during restart - just continue
-                    let _ = player.play(file);
-                    let _ = player.seek(safe_position);
-
-                    // Resume if it was playing
-                    if was_playing {
-                        player.resume();
-                    }
-                }
-            } else {
-                // Not playing, just update pitch
-                player.set_pitch(ratio);
+            let active = player.is_playing() || player.is_paused();
+            let position = player.get_position();
+            if active {
+                player.seek(position);
             }
+            player.set_pitch(ratio);
         }
     }
 
@@ -985,10 +971,6 @@ impl AudioModeState {
         // Start playback if not playing
         if was_stopped {
             self.play_selected();
-            // If it was stopped, just go to the beginning (first region)
-            if let Some(player) = &self.player {
-                let _ = player.seek(std::time::Duration::from_secs(0));
-            }
             return;
         }
 
@@ -1014,7 +996,7 @@ impl AudioModeState {
             .unwrap_or(0.0); // Loop to beginning if no next region found
 
         let new_pos = std::time::Duration::from_secs_f32(next_ratio * duration.as_secs_f32());
-        let _ = player.seek(new_pos);
+        player.seek(new_pos);
     }
 
     /// Seek to previous region (skip back past silence), loop to end if at start
@@ -1025,10 +1007,6 @@ impl AudioModeState {
         // Start playback if not playing
         if was_stopped {
             self.play_selected();
-            // If it was stopped, just go to the beginning (first region)
-            if let Some(player) = &self.player {
-                let _ = player.seek(std::time::Duration::from_secs(0));
-            }
             return;
         }
 
@@ -1063,7 +1041,7 @@ impl AudioModeState {
             };
 
         let new_pos = std::time::Duration::from_secs_f32(prev_ratio * duration.as_secs_f32());
-        let _ = player.seek(new_pos);
+        player.seek(new_pos);
     }
 
     /// Check for silence and skip if in auto-skip mode
@@ -1082,7 +1060,7 @@ impl AudioModeState {
             };
 
         // Only check during active playback
-        if !player.is_playing() {
+        if !player.is_playing() || player.is_seeking() {
             return;
         }
 
@@ -1114,7 +1092,7 @@ impl AudioModeState {
                 if next_ratio < 0.99 {
                     let new_pos =
                         std::time::Duration::from_secs_f32(next_ratio * duration.as_secs_f32());
-                    let _ = player.seek(new_pos);
+                    player.seek(new_pos);
                     // Reset check timer after seeking
                     self.last_silence_check = Some(std::time::Instant::now());
                 }
@@ -1411,43 +1389,43 @@ fn build_database_silent(
     root: &PathBuf,
     status_sender: Sender<String>,
 ) -> Result<(std::time::Duration, usize, usize), String> {
+    use std::fs;
+    let db_path = get_db_path(root).ok_or_else(|| "No database path".to_string())?;
+    if let Some(parent) = db_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let db = Database::open(&db_path)?;
+    build_audio_index(root, status_sender, db)
+}
+
+fn build_audio_index(
+    root: &std::path::Path,
+    status_sender: Sender<String>,
+    db: Database,
+) -> Result<(Duration, usize, usize), String> {
     use crate::core::audio::{AudioFileRecord, MinimalMetadata};
     use ignore::WalkBuilder;
     use std::collections::HashSet;
-    use std::fs;
-    use std::sync::mpsc::channel;
     use std::sync::Arc;
-    use std::time::Instant;
-
     let start_time = Instant::now();
-
-    // Open/create database
-    let db_path = get_db_path(root).ok_or_else(|| "No database path".to_string())?;
-    if let Some(parent) = db_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let db = Database::open(&db_path).map_err(|_| "Failed to open database".to_string())?;
-    let _ = db.set_pragmas();
-
-    // Validity keys of everything already cached, shared with the walker threads.
-    let existing = Arc::new(db.path_index().unwrap_or_default());
-
-    // An interrupted sync must not read as a complete index on the next load.
-    let _ = db.mark_incomplete();
-    let _ = db.begin_transaction();
+    db.set_pragmas()?;
+    db.mark_incomplete()?;
+    db.begin_transaction()?;
+    let existing = Arc::new(db.path_index()?);
 
     enum SyncMessage {
         /// File matches its cached row - nothing to write.
         Unchanged(String),
+        WalkError(String),
         /// New or changed file with freshly extracted metadata.
         Extracted(AudioFileRecord),
     }
 
     // Use parallel walker for faster file discovery and metadata extraction
-    let (record_sender, record_receiver) = channel::<SyncMessage>();
+    let (record_sender, record_receiver) = sync_channel::<SyncMessage>(512);
 
     // Spawn walker thread that processes files in parallel
-    let root_clone = root.clone();
+    let root_clone = root.to_owned();
     let existing_for_walker = Arc::clone(&existing);
     let walker_handle = std::thread::spawn(move || {
         let num_threads = std::thread::available_parallelism()
@@ -1469,7 +1447,10 @@ fn build_database_silent(
 
                 let entry = match entry {
                     Ok(e) => e,
-                    Err(_) => return WalkState::Continue,
+                    Err(err) => {
+                        let _ = tx.send(SyncMessage::WalkError(err.to_string()));
+                        return WalkState::Quit;
+                    }
                 };
 
                 let path = entry.path();
@@ -1493,18 +1474,21 @@ fn build_database_silent(
                 let path_str = path.to_string_lossy().to_string();
 
                 // One stat replaces open+parse when the validity key matches.
-                let stat = entry.metadata().ok();
-                let size = stat.as_ref().map(|m| m.len() as i64);
+                let stat = match entry.metadata() {
+                    Ok(stat) => stat,
+                    Err(err) => {
+                        let _ = tx.send(SyncMessage::WalkError(err.to_string()));
+                        return WalkState::Quit;
+                    }
+                };
+                let size = Some(stat.len() as i64);
                 let mtime_ns = stat
-                    .as_ref()
-                    .and_then(|m| m.modified().ok())
+                    .modified()
+                    .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_nanos() as i64);
 
-                if size.is_some()
-                    && mtime_ns.is_some()
-                    && existing.get(&path_str) == Some(&(size, mtime_ns))
-                {
+                if mtime_ns.is_some() && existing.get(&path_str) == Some(&(size, mtime_ns)) {
                     if tx.send(SyncMessage::Unchanged(path_str)).is_err() {
                         return WalkState::Quit;
                     }
@@ -1547,6 +1531,7 @@ fn build_database_silent(
     while let Ok(message) = record_receiver.recv() {
         file_count += 1;
         match message {
+            SyncMessage::WalkError(err) => return Err(err),
             SyncMessage::Unchanged(path) => {
                 seen.insert(path);
             }
@@ -1562,21 +1547,21 @@ fn build_database_silent(
             let _ = status_sender.send(format!("PROGRESS:{}", file_count));
         }
 
-        // Insert and commit every 500 files
+        // Flush records in batches inside the rebuild transaction
         if batch.len() >= 500 {
-            let _ = db.upsert_files_batch(&batch);
+            db.upsert_files_batch(&batch)?;
             batch.clear();
-            let _ = db.commit_transaction();
-            let _ = db.begin_transaction();
         }
     }
 
     // Wait for walker to finish
-    let _ = walker_handle.join();
+    walker_handle
+        .join()
+        .map_err(|_| "Audio index walker panicked")?;
 
     // Insert remaining files
     if !batch.is_empty() {
-        let _ = db.upsert_files_batch(&batch);
+        db.upsert_files_batch(&batch)?;
     }
 
     // Drop rows for files that disappeared since the last sync
@@ -1585,10 +1570,10 @@ fn build_database_silent(
         .filter(|path| !seen.contains(*path))
         .cloned()
         .collect();
-    let _ = db.delete_paths(&stale);
+    db.delete_paths(&stale)?;
 
-    let _ = db.commit_transaction();
-    let _ = db.mark_complete();
+    db.mark_complete()?;
+    db.commit_transaction()?;
 
     Ok((start_time.elapsed(), file_count, updated_count))
 }
@@ -1707,8 +1692,42 @@ mod browser_tests {
         loader.running = Some((cancel.clone(), rx));
         loader.request(Some("b.wav".into()), true);
         loader.request(Some("a.wav".into()), true);
-        tx.send(PreviewResult::Metadata(None)).unwrap();
+        tx.send(PreviewResult::Metadata(None, None)).unwrap();
         loader.poll(|_| panic!("applied superseded metadata"));
         assert!(loader.pending && cancel.load(Ordering::Relaxed));
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    #[test]
+    fn failed_write_or_walk_preserves_rows_and_leaves_index_incomplete() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("recordings");
+        std::fs::create_dir(&root).unwrap();
+        let db_path = temp.path().join("index.db");
+        let path = root.join("original.wav");
+        std::fs::write(&path, b"one").unwrap();
+        let sync = || build_audio_index(&root, channel().0, Database::open(&db_path).unwrap());
+        sync().unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::write(root.join("replacement.wav"), b"two").unwrap();
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_write BEFORE INSERT ON audio_files
+             BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;",
+            )
+            .unwrap();
+        assert!(sync().unwrap_err().contains("fixture write failure"));
+        let db = Database::open(&db_path).unwrap();
+        assert!(!db.is_complete().unwrap());
+        assert_eq!(db.get_all_files().unwrap()[0].file_name, "original.wav");
+        std::fs::rename(&root, temp.path().join("moved")).unwrap();
+        assert!(sync().is_err());
+        assert!(!db.is_complete().unwrap());
+        assert_eq!(db.get_all_files().unwrap()[0].file_name, "original.wav");
     }
 }

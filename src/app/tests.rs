@@ -3,8 +3,7 @@
 //! These exercise the buffer/diff/operation-store plumbing that drives
 //! yank/cut/paste, deletion, and cross-directory operation persistence —
 //! the stateful logic that has historically had no coverage. They assert on
-//! *staged* operations (`pending_ops()` and the global store) and never call
-//! `sync()`, so nothing touches the real filesystem or trash.
+//! staged operations and sync results using temporary directories and an isolated trash.
 
 use super::*;
 use crate::core::FsOperation;
@@ -283,4 +282,118 @@ fn text_file_detection_rejects_binary_content() {
 
     assert!(App::is_text_file(&text));
     assert!(!App::is_text_file(&binary));
+}
+
+#[test]
+fn sync_rejects_duplicate_targets_before_moving_files() {
+    let (_tmp, mut app) = app_with(&[("a", false), ("b", false)]);
+    for line in &mut app.current.buffer.lines {
+        line.text = "shared".into();
+    }
+    assert!(app.sync().is_err());
+    assert!(app.cwd.join("a").exists());
+    assert!(app.cwd.join("b").exists());
+    assert!(!app.cwd.join("shared").exists());
+}
+
+#[test]
+fn canceled_delete_is_removed_from_captured_operations() {
+    let (_tmp, mut app) = app_with(&[("keep", false)]);
+    app.delete_line();
+    app.capture_current_operations();
+    app.undo();
+    app.sync().unwrap();
+    assert!(app.cwd.join("keep").is_file());
+}
+
+#[test]
+fn refresh_preserves_nested_operations_and_invalidates_old_undo() {
+    let (_tmp, mut app) = app_with(&[("a", false), ("b", false)]);
+    app.select_by_name("a");
+    app.save_undo_state();
+    app.current.buffer.lines[app.current.cursor].text = "sub/a..old".into();
+    stdfs::write(app.cwd.join("new"), "new").unwrap();
+    app.refresh_current_dir().unwrap();
+    app.undo();
+    assert!(
+        matches!(&app.pending_ops()[..], [FsOperation::Rename { to, .. }] if to == &app.cwd.join("sub/a..old"))
+    );
+    app.sync().unwrap();
+    assert!(app.cwd.join("sub/a..old").is_file());
+    assert!(app.cwd.join("new").is_file());
+}
+
+#[test]
+fn commit_rename_chain_vacates_each_destination() {
+    let (_tmp, mut app) = app_with(&[("a", false), ("b", false)]);
+    for line in &mut app.current.buffer.lines {
+        let new = if line.text == "a" { "b" } else { "c" };
+        stdfs::write(app.cwd.join(&line.text), &line.text).unwrap();
+        line.text = new.into();
+    }
+    app.sync().unwrap();
+    assert_eq!(stdfs::read_to_string(app.cwd.join("b")).unwrap(), "a");
+    assert_eq!(stdfs::read_to_string(app.cwd.join("c")).unwrap(), "b");
+}
+
+#[test]
+fn replacement_at_captured_source_survives_refresh_and_sync() {
+    let (_tmp, mut app) = app_with(&[("source", false)]);
+    let src = app.cwd.join("source");
+    app.delete_line();
+    app.capture_current_operations();
+    stdfs::rename(&src, app.cwd.join("original")).unwrap();
+    stdfs::write(&src, "replacement").unwrap();
+    app.refresh_current_dir().unwrap();
+    assert!(app.sync().is_err());
+    assert_eq!(stdfs::read_to_string(src).unwrap(), "replacement");
+}
+
+#[test]
+fn failed_sync_retries_only_outstanding_operations() {
+    let (_tmp, mut app) = app_with(&[("a", false), ("b", false)]);
+    app.select_by_name("a");
+    app.delete_line();
+    app.select_by_name("b");
+    app.current.buffer.lines[app.current.cursor].text = "b/child".into();
+    assert!(app.sync().is_err());
+    assert_eq!(app.global_operations.total_count(), 1);
+    assert!(!app.cwd.join("a").exists());
+    app.current.buffer.lines[0].text = "recovered".into();
+    app.sync().unwrap();
+    assert!(app.cwd.join("recovered").is_file());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn trash_round_trip_preserves_non_unicode_filename() {
+    use std::os::unix::ffi::OsStrExt;
+    let (_tmp, mut app) = app_with(&[("file-�", false)]);
+    let other = app.cwd.join(std::ffi::OsStr::from_bytes(b"file-\xff"));
+    stdfs::write(&other, "native").unwrap();
+    app.refresh_current_dir().unwrap();
+    let i = app
+        .current
+        .buffer
+        .lines
+        .iter()
+        .position(|l| l.filename() == other.file_name().unwrap())
+        .unwrap();
+    app.current.set_cursor(i);
+    assert_eq!(app.current.selected_path(), Some(other.clone()));
+    app.delete_line();
+    app.sync().unwrap();
+    assert!(app.cwd.join("file-�").is_file());
+    assert!(!other.exists());
+    let trash = crate::fs::trash_dir().unwrap();
+    let entry = stdfs::read_dir(trash)
+        .unwrap()
+        .flatten()
+        .find(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .unwrap();
+    assert_eq!(
+        crate::fs::restore_from_trash(&entry.path(), &app.cwd).unwrap(),
+        other
+    );
+    assert_eq!(stdfs::read_to_string(other).unwrap(), "native");
 }

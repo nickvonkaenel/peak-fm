@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
 use super::tapped_source::TappedSource;
+use super::worker::LatestWorker;
 
 /// Temporarily suppress stderr output (for rodio/cpal errors when audio device is lost)
 #[cfg(unix)]
@@ -191,7 +192,52 @@ where
     }
 }
 
+type FileDecoder = Decoder<BufReader<File>>;
+
+fn open_decoder(path: &std::path::Path) -> Result<FileDecoder, String> {
+    let file = File::open(path).map_err(|e| format!("Failed to open audio file: {e}"))?;
+    Decoder::new(BufReader::new(file)).map_err(|e| format!("Failed to decode audio file: {e}"))
+}
+
+fn prepare_seek(
+    (path, position): (PathBuf, Duration),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<FileDecoder, String> {
+    let mut decoder = open_decoder(&path)?;
+    if position.is_zero() {
+        return Ok(decoder);
+    }
+    match decoder.try_seek(position) {
+        Ok(()) => return Ok(decoder),
+        Err(err) if !err.source_intact() => decoder = open_decoder(&path)?,
+        Err(_) => {}
+    }
+    // Fall back to decoding for formats without native seeks. Check for a
+    // replacement request between chunks even during long-distance seeks.
+    let frames = (position.as_nanos() * decoder.sample_rate() as u128) / 1_000_000_000;
+    let mut remaining = frames * decoder.channels() as u128;
+    while remaining > 0 {
+        if cancelled() {
+            return Err("Seek cancelled".into());
+        }
+        let chunk = remaining.min(4096) as usize;
+        if decoder.nth(chunk - 1).is_none() {
+            break;
+        }
+        remaining -= chunk as u128;
+    }
+    Ok(decoder)
+}
+
+#[derive(Clone, Copy)]
+struct PendingSeek {
+    position: Duration,
+    paused: bool,
+}
+
 pub struct AudioPlayer {
+    seeks: LatestWorker<(PathBuf, Duration), Result<FileDecoder, String>>,
+    pending_seek: Mutex<Option<PendingSeek>>,
     _stream: OutputStream,
     stream_handle: OutputStreamHandle,
     current_sink: Arc<Mutex<Option<Sink>>>,
@@ -210,6 +256,8 @@ impl AudioPlayer {
         let (stream, stream_handle) = OutputStream::try_default().ok()?;
 
         Some(Self {
+            seeks: LatestWorker::new(prepare_seek),
+            pending_seek: Mutex::new(None),
             _stream: stream,
             stream_handle,
             current_sink: Arc::new(Mutex::new(None)),
@@ -234,25 +282,25 @@ impl AudioPlayer {
     }
 
     pub fn play(&self, path: PathBuf) -> Result<(), String> {
-        // Stop any currently playing sound first
-        let mut sink_lock = self.current_sink.lock();
-        if let Some(sink) = sink_lock.take() {
-            sink.stop();
-        }
-        drop(sink_lock);
+        let decoded = open_decoder(&path)?;
+        let total_duration = decoded.total_duration();
+        self.replace_source(decoded, Duration::ZERO, false)?;
+        self.seeks.replace(None);
+        *self.pending_seek.lock() = None;
+        *self.current_file.lock() = Some(path);
+        *self.duration.lock() = total_duration;
+        Ok(())
+    }
 
-        // Get current volume and pitch
+    fn replace_source(
+        &self,
+        decoded: FileDecoder,
+        position: Duration,
+        paused: bool,
+    ) -> Result<(), String> {
         let volume = *self.volume.lock();
         let pitch = *self.pitch.lock();
-
-        // Open the audio file
-        let file = File::open(&path).map_err(|e| format!("Failed to open audio file: {}", e))?;
-        let decoded = Decoder::new(BufReader::new(file))
-            .map_err(|e| format!("Failed to decode audio file: {}", e))?;
-
-        // Check channel count and convert 5-channel to 6-channel if needed
         let channels = decoded.channels();
-        let total_duration = decoded.total_duration();
         let converted = decoded.convert_samples::<f32>();
 
         // Create new sink - suppress stderr from rodio/cpal when device is unavailable
@@ -284,21 +332,24 @@ impl AudioPlayer {
                 }
             };
 
+        if paused {
+            sink.pause();
+        }
+        if let Some(old) = self.current_sink.lock().take() {
+            old.stop();
+        }
         sink.append(source);
-
-        // Update state
         *self.current_sink.lock() = Some(sink);
-        *self.current_file.lock() = Some(path);
-        *self.duration.lock() = total_duration;
-
-        // Reset time tracking
-        *self.play_start_time.lock() = Some(Instant::now());
-        *self.paused_position.lock() = Duration::from_secs(0);
+        *self.play_start_time.lock() = (!paused).then(Instant::now);
+        *self.paused_position.lock() = position;
 
         Ok(())
     }
 
     pub fn pause(&self) {
+        if let Some(pending) = self.pending_seek.lock().as_mut() {
+            pending.paused = true;
+        }
         if let Some(sink) = self.current_sink.lock().as_ref() {
             // Save current position when pausing (convert real time to content time)
             if let Some(start_time) = *self.play_start_time.lock() {
@@ -315,6 +366,10 @@ impl AudioPlayer {
     }
 
     pub fn resume(&self) {
+        if let Some(pending) = self.pending_seek.lock().as_mut() {
+            pending.paused = false;
+            return;
+        }
         if let Some(sink) = self.current_sink.lock().as_ref() {
             // Restart timer when resuming
             *self.play_start_time.lock() = Some(Instant::now());
@@ -331,6 +386,8 @@ impl AudioPlayer {
     }
 
     pub fn stop(&self) {
+        self.seeks.replace(None);
+        *self.pending_seek.lock() = None;
         let mut sink_lock = self.current_sink.lock();
         if let Some(sink) = sink_lock.take() {
             sink.stop();
@@ -349,6 +406,9 @@ impl AudioPlayer {
     }
 
     pub fn is_playing(&self) -> bool {
+        if let Some(pending) = *self.pending_seek.lock() {
+            return !pending.paused;
+        }
         self.current_sink
             .lock()
             .as_ref()
@@ -357,6 +417,9 @@ impl AudioPlayer {
     }
 
     pub fn is_paused(&self) -> bool {
+        if let Some(pending) = *self.pending_seek.lock() {
+            return pending.paused;
+        }
         self.current_sink
             .lock()
             .as_ref()
@@ -365,6 +428,9 @@ impl AudioPlayer {
     }
 
     pub fn is_stopped(&self) -> bool {
+        if self.pending_seek.lock().is_some() {
+            return false;
+        }
         self.current_sink
             .lock()
             .as_ref()
@@ -392,6 +458,9 @@ impl AudioPlayer {
     }
 
     pub fn get_position(&self) -> Duration {
+        if let Some(pending) = *self.pending_seek.lock() {
+            return pending.position;
+        }
         // Check if the sink is empty (file finished)
         let sink_lock = self.current_sink.lock();
         let is_empty = sink_lock.as_ref().map(|sink| sink.empty()).unwrap_or(true);
@@ -428,87 +497,35 @@ impl AudioPlayer {
         }
     }
 
-    pub fn seek(&self, position: Duration) -> Result<(), String> {
-        // Get the current file path
-        let file_path = match self.current_file.lock().clone() {
-            Some(path) => path,
-            None => return Ok(()), // No file playing, nothing to seek
+    pub fn seek(&self, position: Duration) {
+        let Some(path) = self.current_file() else {
+            return;
         };
-
-        // Check if we were playing or paused
-        let was_playing = self.is_playing();
-
-        // Stop current playback
-        let mut sink_lock = self.current_sink.lock();
-        if let Some(sink) = sink_lock.take() {
-            sink.stop();
+        let paused = !self.is_playing();
+        if !paused && !self.is_seeking() {
+            self.pause();
         }
-        drop(sink_lock);
+        *self.pending_seek.lock() = Some(PendingSeek { position, paused });
+        self.seeks.replace(Some((path, position)));
+    }
 
-        // Get current volume and pitch
-        let volume = *self.volume.lock();
-        let pitch = *self.pitch.lock();
+    pub fn is_seeking(&self) -> bool {
+        self.pending_seek.lock().is_some()
+    }
 
-        // Open the audio file
-        let file =
-            File::open(&file_path).map_err(|e| format!("Failed to open audio file: {}", e))?;
-        let decoded = Decoder::new(BufReader::new(file))
-            .map_err(|e| format!("Failed to decode audio file: {}", e))?;
-
-        // Check channel count and convert 5-channel to 6-channel if needed
-        let channels = decoded.channels();
-        let converted = decoded.convert_samples::<f32>();
-
-        // Skip to the desired position
-        let skipped = converted.skip_duration(position);
-
-        // Create new sink - suppress stderr from rodio/cpal when device is unavailable
-        let sink = suppress_stderr(|| Sink::try_new(&self.stream_handle))
-            .map_err(|_| "Audio device unavailable".to_string())?;
-
-        sink.set_volume(volume);
-
-        // Wrap with TappedSource if analyzer is enabled
-        let source: Box<dyn Source<Item = f32> + Send> =
-            if let Some(ref sender) = self.analyzer_sender {
-                // Analyzer enabled - apply pitch first, then tap the audio stream
-                // This ensures the analyzer sees the actual pitched audio being played
-                if channels == 5 {
-                    let pitched = FiveToSixChannel::new(skipped).speed(pitch);
-                    let tapped = TappedSource::new(pitched, sender.clone(), 6);
-                    Box::new(tapped)
-                } else {
-                    let pitched = skipped.speed(pitch);
-                    let tapped = TappedSource::new(pitched, sender.clone(), channels);
-                    Box::new(tapped)
+    pub fn poll_seek(&self) -> Result<(), String> {
+        if let Some(result) = self.seeks.take() {
+            let pending = self.pending_seek.lock().take();
+            if let Some(pending) = pending {
+                let replace = result.and_then(|decoder| {
+                    self.replace_source(decoder, pending.position, pending.paused)
+                });
+                if replace.is_err() && !pending.paused {
+                    self.resume();
                 }
-            } else {
-                // No analyzer - use original flow
-                if channels == 5 {
-                    Box::new(FiveToSixChannel::new(skipped).speed(pitch))
-                } else {
-                    Box::new(skipped.speed(pitch))
-                }
-            };
-
-        sink.append(source);
-
-        // If we were paused, pause the new sink immediately
-        if !was_playing {
-            sink.pause();
+                return replace;
+            }
         }
-
-        // Update state
-        *self.current_sink.lock() = Some(sink);
-        *self.paused_position.lock() = position;
-
-        // Update time tracking
-        if was_playing {
-            *self.play_start_time.lock() = Some(Instant::now());
-        } else {
-            *self.play_start_time.lock() = None;
-        }
-
         Ok(())
     }
 
@@ -524,5 +541,21 @@ impl AudioPlayer {
         } else {
             (self.get_position().as_secs_f32() / duration.as_secs_f32()).min(1.0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seek_preparation_positions_decoder_on_stereo_frame_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("seek.wav");
+        let samples = crate::core::audio::write_test_wave(&path);
+        let mut decoder = prepare_seek((path, Duration::from_millis(200)), &|| false).unwrap();
+        let sample = 1600 * 2;
+        assert_eq!(decoder.next(), Some(samples[sample]));
+        assert_eq!(decoder.next(), Some(samples[sample + 1]));
     }
 }

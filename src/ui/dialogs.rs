@@ -299,63 +299,43 @@ pub(super) fn render_settings(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(paragraph, popup_area);
 }
 
-pub(super) fn render_sync_confirm(frame: &mut Frame, area: Rect, app: &App, scroll: usize) {
-    // Get all operations grouped by directory
-    let summary = app.global_operations.get_summary();
-    let total_ops: usize = summary.iter().map(|(_, ops)| ops.len()).sum();
-    let dir_count = summary.len();
-
-    let header = if dir_count > 1 {
-        format!("{} operation(s) in {} directories:", total_ops, dir_count)
-    } else {
-        format!("{} operation(s):", total_ops)
+fn confirmation_rows(app: &App) -> Vec<(String, Color)> {
+    use crate::core::FsOperation;
+    let display = |path: &std::path::Path| {
+        path.strip_prefix(&app.cwd)
+            .unwrap_or(path)
+            .display()
+            .to_string()
     };
+    app.global_operations
+        .all_operations()
+        .iter()
+        .map(|op| match op {
+            FsOperation::Create { path, is_dir } => (
+                format!(
+                    "+ Create {} {}",
+                    if *is_dir { "dir" } else { "file" },
+                    display(path)
+                ),
+                Color::Green,
+            ),
+            FsOperation::Delete { path } => (format!("- Delete {}", display(path)), Color::Red),
+            FsOperation::Rename { from, to } => (
+                format!("~ Move {} → {}", display(from), display(to)),
+                Color::Yellow,
+            ),
+            FsOperation::Copy { from, to, .. } => (
+                format!("c Copy {} → {}", display(from), display(to)),
+                Color::Cyan,
+            ),
+        })
+        .collect()
+}
+
+pub(super) fn render_sync_confirm(frame: &mut Frame, area: Rect, app: &App, scroll: usize) {
+    let op_strings = confirmation_rows(app);
+    let header = format!("{} operation(s):", op_strings.len());
     let footer = "Apply changes? y/n";
-
-    let mut op_strings: Vec<(String, Color)> = Vec::new();
-
-    // Group operations by directory
-    for (dir, ops) in &summary {
-        // Add directory header
-        let dir_display = dir.to_string_lossy();
-        #[cfg(target_os = "windows")]
-        let dir_display = dir_display.strip_prefix(r"\\?\").unwrap_or(&dir_display);
-        #[cfg(not(target_os = "windows"))]
-        let dir_display = dir_display.as_ref();
-
-        op_strings.push((format!("{}:", dir_display), Color::DarkGray));
-
-        // Add operations for this directory
-        for op in ops {
-            let (icon, color, desc) = match op {
-                crate::core::FsOperation::Create { path, is_dir } => {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    let kind = if *is_dir { "dir" } else { "file" };
-                    ("+", Color::Green, format!("Create {} {}", kind, name))
-                }
-                crate::core::FsOperation::Delete { path } => {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    ("-", Color::Red, format!("Delete {}", name))
-                }
-                crate::core::FsOperation::Rename { from, to } => {
-                    let from_name = from.file_name().unwrap_or_default().to_string_lossy();
-                    let to_name = to.file_name().unwrap_or_default().to_string_lossy();
-                    ("~", Color::Yellow, format!("{} → {}", from_name, to_name))
-                }
-                crate::core::FsOperation::Copy { from, to, .. } => {
-                    let from_name = from.file_name().unwrap_or_default().to_string_lossy();
-                    let to_name = to.file_name().unwrap_or_default().to_string_lossy();
-                    ("c", Color::Cyan, format!("{} → {}", from_name, to_name))
-                }
-            };
-            op_strings.push((format!("  {} {}", icon, desc), color));
-        }
-
-        // Add blank line between directories if there are more
-        if dir_count > 1 {
-            op_strings.push((String::new(), Color::Reset));
-        }
-    }
 
     // Calculate required width based on content
     let mut max_content_width = header.len();
@@ -468,104 +448,10 @@ pub(super) fn render_sync_confirm(frame: &mut Frame, area: Rect, app: &App, scro
 }
 
 pub(super) fn render_quit_confirm(frame: &mut Frame, area: Rect, app: &App, scroll: usize) {
-    let ops = app.pending_ops();
-
-    // Get the base path for relative display
-    let base_path = &app.cwd;
-
-    // Collect implicit directory creations from rename/copy/create operations
-    let mut implicit_dirs: std::collections::HashSet<std::path::PathBuf> =
-        std::collections::HashSet::new();
-    for op in &ops {
-        let to_path = match op {
-            crate::core::FsOperation::Rename { to, from, .. } => {
-                // Only if moving to different directory
-                if from.parent() != to.parent() {
-                    Some(to)
-                } else {
-                    None
-                }
-            }
-            crate::core::FsOperation::Copy { to, .. } => Some(to),
-            crate::core::FsOperation::Create { path, .. } => Some(path),
-            _ => None,
-        };
-        if let Some(to) = to_path {
-            if let Some(parent) = to.parent() {
-                // Check if parent is not the base directory and doesn't exist
-                if parent != base_path && !parent.exists() {
-                    implicit_dirs.insert(parent.to_path_buf());
-                }
-            }
-        }
-    }
-
-    // Build content strings first to calculate width
-    let total_ops = ops.len() + implicit_dirs.len();
-    let header = format!("You have {} unsaved change(s):", total_ops);
+    let op_strings = confirmation_rows(app);
+    let header = format!("You have {} unsaved change(s):", op_strings.len());
     let footer1 = "Discard and quit? y/n";
     let footer2 = "Save and quit? S";
-
-    let mut op_strings: Vec<(String, Color)> = Vec::new();
-
-    // Show implicit directory creations first
-    for dir in &implicit_dirs {
-        // Show path relative to base
-        let rel_path = dir.strip_prefix(base_path).unwrap_or(dir);
-        op_strings.push((
-            format!("  + Create dir {}", rel_path.display()),
-            Color::Green,
-        ));
-    }
-
-    for op in &ops {
-        let (icon, color, desc) = match op {
-            crate::core::FsOperation::Create { path, is_dir } => {
-                // Show path relative to base for nested creates
-                let rel_path = path.strip_prefix(base_path).unwrap_or(path);
-                let kind = if *is_dir { "dir" } else { "file" };
-                (
-                    "+",
-                    Color::Green,
-                    format!("Create {} {}", kind, rel_path.display()),
-                )
-            }
-            crate::core::FsOperation::Delete { path } => {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                ("-", Color::Red, format!("Delete {}", name))
-            }
-            crate::core::FsOperation::Rename { from, to } => {
-                // Check if this is a move to a different directory
-                let from_parent = from.parent();
-                let to_parent = to.parent();
-                let from_name = from.file_name().unwrap_or_default().to_string_lossy();
-                let to_name = to.file_name().unwrap_or_default().to_string_lossy();
-
-                if from_parent != to_parent {
-                    // Moving to different directory - show the relative path
-                    let to_rel = if let Some(parent) = to_parent {
-                        if let Some(parent_name) = parent.file_name() {
-                            format!("{}/{}", parent_name.to_string_lossy(), to_name)
-                        } else {
-                            to_name.to_string()
-                        }
-                    } else {
-                        to_name.to_string()
-                    };
-                    ("→", Color::Blue, format!("{} → {}", from_name, to_rel))
-                } else {
-                    // Same directory rename
-                    ("~", Color::Yellow, format!("{} → {}", from_name, to_name))
-                }
-            }
-            crate::core::FsOperation::Copy { from, to, .. } => {
-                let from_name = from.file_name().unwrap_or_default().to_string_lossy();
-                let to_name = to.file_name().unwrap_or_default().to_string_lossy();
-                ("c", Color::Cyan, format!("{} → {}", from_name, to_name))
-            }
-        };
-        op_strings.push((format!("  {} {}", icon, desc), color));
-    }
 
     // Calculate required width based on content
     let mut max_content_width = header.len();

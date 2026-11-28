@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration as StdDuration, SystemTime};
 
 use crate::paths::APP_DIR_NAME;
@@ -291,7 +290,12 @@ impl WaveformData {
         Some(region_start as f32 / self.peaks.len() as f32)
     }
 
-    fn decode(path: &Path, target_width: usize, cancelled: &AtomicBool) -> Result<Self, String> {
+    fn decode_peaks(
+        path: &Path,
+        target_width: usize,
+        exact_samples: Option<u64>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Self, u64, Option<u64>), String> {
         let file = File::open(path).map_err(|e| e.to_string())?;
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -322,104 +326,108 @@ impl WaveformData {
             .make(&track.codec_params, &DecoderOptions { verify: false })
             .map_err(|e| format!("Failed to create decoder: {}", e))?;
 
-        let mut samples = Vec::new();
-        let mut sample_buf = None;
-
-        // Decode all samples
-        while let Ok(packet) = format.next_packet() {
-            if cancelled.load(Ordering::Relaxed) {
-                return Err("Preview superseded".into());
+        let expected =
+            exact_samples.or_else(|| track.codec_params.n_frames?.checked_mul(channels? as u64));
+        let mut total = 0u64;
+        let mut peaks = Vec::with_capacity(target_width);
+        let mut sample_buf: Option<SampleBuffer<f32>> = None;
+        let mut bucket = 0u64;
+        let width = target_width as u64;
+        let mut extrema = (f32::INFINITY, f32::NEG_INFINITY);
+        loop {
+            if cancelled() {
+                return Err("Waveform cancelled".into());
             }
+            let packet = match format.next_packet() {
+                Ok(packet) => packet,
+                Err(symphonia::core::errors::Error::IoError(err))
+                    if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    break
+                }
+                Err(err) => return Err(err.to_string()),
+            };
             if packet.track_id() != track_id {
                 continue;
             }
-
-            match decoder.decode(&packet) {
-                Ok(decoded) => {
-                    if sample_buf.is_none() {
-                        let spec = *decoded.spec();
-                        let duration = decoded.capacity() as u64;
-                        sample_buf = Some(SampleBuffer::<f32>::new(duration, spec));
-                    }
-
-                    if let Some(buf) = &mut sample_buf {
-                        buf.copy_interleaved_ref(decoded);
-                        samples.extend_from_slice(buf.samples());
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-
-        if samples.is_empty() {
-            return Ok(Self {
-                version: WAVEFORM_CACHE_VERSION,
-                peaks: Vec::new(),
-                duration: None,
-                sample_rate,
-            });
-        }
-
-        // Calculate duration from sample count
-        let duration = if let (Some(sr), Some(ch)) = (sample_rate, channels) {
-            if sr > 0 && ch > 0 {
-                let total_frames = samples.len() / ch;
-                let secs = total_frames as f64 / sr as f64;
-                Some(StdDuration::from_secs_f64(secs))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // Downsample to target width with progressive updates
-        let mut peaks = Vec::with_capacity(target_width);
-        let total_samples = samples.len();
-
-        for bucket_idx in 0..target_width {
-            if cancelled.load(Ordering::Relaxed) {
-                return Err("Preview superseded".into());
-            }
-            // Calculate the exact range of samples for this bucket
-            let start = (bucket_idx * total_samples) / target_width;
-            let end = ((bucket_idx + 1) * total_samples) / target_width;
-
-            if start >= end {
+            let decoded = match decoder.decode(&packet) {
+                Ok(decoded) => decoded,
+                Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
+                Err(err) => return Err(err.to_string()),
+            };
+            let count = (decoded.frames() * decoded.spec().channels.count()) as u64;
+            let start = total;
+            total += count;
+            let Some(expected) = expected.filter(|n| *n >= total) else {
+                continue;
+            };
+            if width == 0 {
                 continue;
             }
-
-            let mut min = f32::MAX;
-            let mut max = f32::MIN;
-
-            for &sample in &samples[start..end] {
-                min = min.min(sample);
-                max = max.max(sample);
+            let capacity = decoded.capacity() * decoded.spec().channels.count();
+            if sample_buf
+                .as_ref()
+                .is_none_or(|buf| buf.capacity() < capacity)
+            {
+                sample_buf = Some(SampleBuffer::new(
+                    decoded.capacity() as u64,
+                    *decoded.spec(),
+                ));
             }
-
-            peaks.push((min, max));
+            let buf = sample_buf.as_mut().unwrap();
+            buf.copy_interleaved_ref(decoded);
+            let mut pos = start;
+            while pos < total {
+                let end = ((bucket + 1) as u128 * expected as u128 / width as u128) as u64;
+                let limit = end.min(total);
+                for &sample in &buf.samples()[(pos - start) as usize..(limit - start) as usize] {
+                    extrema = (extrema.0.min(sample), extrema.1.max(sample));
+                }
+                pos = limit;
+                if pos == end {
+                    if extrema.0 <= extrema.1 {
+                        peaks.push(extrema);
+                    }
+                    extrema = (f32::INFINITY, f32::NEG_INFINITY);
+                    bucket += 1;
+                }
+            }
         }
-
-        Ok(Self {
-            version: WAVEFORM_CACHE_VERSION,
-            peaks,
-            duration,
-            sample_rate,
-        })
+        let duration = match (sample_rate, channels) {
+            (Some(rate), Some(ch)) if total > 0 && rate > 0 && ch > 0 => Some(
+                StdDuration::from_secs_f64((total / ch as u64) as f64 / rate as f64),
+            ),
+            _ => None,
+        };
+        Ok((
+            Self {
+                version: WAVEFORM_CACHE_VERSION,
+                peaks,
+                duration,
+                sample_rate,
+            },
+            total,
+            expected,
+        ))
     }
 
-    fn get_cache_path(path: &Path) -> Result<PathBuf, String> {
+    fn get_cache_path(path: &Path, target_width: usize) -> Result<PathBuf, String> {
         // Get file metadata for modification time
         let metadata = fs::metadata(path).map_err(|e| e.to_string())?;
         let modified = metadata.modified().map_err(|e| e.to_string())?;
-        let modified_secs = modified
+        let modified_ns = modified
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or(StdDuration::from_secs(0))
-            .as_secs();
+            .as_nanos();
 
         // Create hash of file path + modification time
         let path_str = path.to_string_lossy();
-        let key = format!("{}{}", path_str, modified_secs);
+        let key = format!(
+            "{}:{}:{}:{target_width}",
+            path_str,
+            modified_ns,
+            metadata.len()
+        );
         let hash = blake3::hash(key.as_bytes());
         let hash_hex = hash.to_hex();
 
@@ -441,9 +449,8 @@ impl WaveformData {
         Ok(cache_dir.join(format!("{}.bin", &hash_hex[..16])))
     }
 
-    pub fn load_from_cache(path: &Path) -> Option<Self> {
-        let cache_path = Self::get_cache_path(path).ok()?;
-        let cached_data = fs::read(&cache_path).ok()?;
+    fn load_from_cache(cache_path: &Path) -> Option<Self> {
+        let cached_data = fs::read(cache_path).ok()?;
         let waveform: Self = bincode::deserialize(&cached_data).ok()?;
 
         // Check version - if it doesn't match, reject the cached data
@@ -454,29 +461,74 @@ impl WaveformData {
         Some(waveform)
     }
 
-    fn save_to_cache(&self, path: &Path) -> Result<(), String> {
-        let cache_path = Self::get_cache_path(path)?;
+    fn save_to_cache(&self, cache_path: &Path) -> Result<(), String> {
         let encoded = bincode::serialize(self).map_err(|e| e.to_string())?;
-        fs::write(&cache_path, encoded).map_err(|e| e.to_string())?;
+        fs::write(cache_path, encoded).map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn generate_with_cache(
         path: &Path,
         target_width: usize,
-        cancelled: &AtomicBool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, String> {
         // Try to load from cache first
-        if let Some(cached) = Self::load_from_cache(path) {
+        let cache_path = Self::get_cache_path(path, target_width).ok();
+        if let Some(cached) = cache_path.as_deref().and_then(Self::load_from_cache) {
             return Ok(cached);
         }
 
         // Cache miss - generate waveform
-        let waveform = Self::decode(path, target_width, cancelled)?;
+        let (mut waveform, samples, expected) =
+            Self::decode_peaks(path, target_width, None, cancelled)?;
+        // Containers without a trustworthy frame count need a counting pass to
+        // preserve the exact time boundaries used for region seeking.
+        if samples > 0 && expected != Some(samples) {
+            let (second, observed, _) =
+                Self::decode_peaks(path, target_width, Some(samples), cancelled)?;
+            if observed != samples {
+                return Err("Audio changed during waveform generation".into());
+            }
+            waveform = second;
+        }
 
         // Save to cache (ignore errors)
-        let _ = waveform.save_to_cache(path);
+        if let Some(cache_path) = cache_path {
+            let _ = waveform.save_to_cache(&cache_path);
+        }
 
         Ok(waveform)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_peaks_match_exact_sample_ranges_across_packets() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("signal.wav");
+        let samples = crate::core::audio::write_test_wave(&path);
+        for width in [400, samples.len() + 1] {
+            let (waveform, total, _) =
+                WaveformData::decode_peaks(&path, width, None, &|| false).unwrap();
+            assert_eq!(total as usize, samples.len());
+            assert_eq!(
+                waveform.duration,
+                Some(StdDuration::from_secs_f64(5005.0 / 8000.0))
+            );
+            let expected: Vec<_> = (0..width)
+                .filter_map(|i| {
+                    let range =
+                        &samples[i * samples.len() / width..(i + 1) * samples.len() / width];
+                    Some((
+                        *range.iter().min()? as f32 / 32768.0,
+                        *range.iter().max()? as f32 / 32768.0,
+                    ))
+                })
+                .collect();
+            assert_eq!(waveform.peaks, expected);
+        }
     }
 }

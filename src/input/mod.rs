@@ -1,3 +1,3 @@
 pub mod mode;
 
-pub use mode::{ConfirmAction, Mode, SearchDirection, VisualEditType};
+pub use mode::{ConfirmAction, GitCommitDraft, Mode, SearchDirection, VisualEditType};

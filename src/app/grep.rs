@@ -3,9 +3,6 @@
 use std::io;
 use std::path::PathBuf;
 
-use crossterm::execute;
-use crossterm::terminal::{Clear, ClearType};
-
 use crate::core::preview::{FilePreview, Preview};
 use crate::core::search::SearchModeState;
 use crate::core::GrepModeState;
@@ -32,6 +29,8 @@ impl App {
 
     fn enter_grep_mode_in(&mut self, search_root: &PathBuf) {
         self.grep_state = Some(GrepModeState::new(search_root.clone(), self.show_hidden));
+        self.pending_image = None;
+        self.image_loader.cancel_pending();
         self.mode = Mode::Grep;
         self.preview = Preview::None;
 
@@ -112,6 +111,7 @@ impl App {
 
                 self.find_state = Some(state);
                 self.mode = Mode::Find;
+                self.refresh_find_preview();
                 self.zoxide_mode = false;
 
                 let root_display = if search_root != self.cwd {
@@ -146,8 +146,10 @@ impl App {
                 );
 
                 self.grep_state = Some(state);
+                self.pending_image = None;
+                self.image_loader.cancel_pending();
                 self.mode = Mode::Grep;
-                self.preview = Preview::None;
+                self.refresh_grep_preview();
 
                 let root_display = if search_root != self.cwd {
                     format!(
@@ -260,9 +262,7 @@ impl App {
                 let line_num = result.line_num;
                 if self.search_navigate_on_open {
                     // New behavior: exit grep mode, navigate to file's directory, open file
-                    let filename = full_path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string());
+                    let filename = full_path.file_name().map(ToOwned::to_owned);
                     let parent = full_path.parent().map(|p| p.to_path_buf());
                     self.exit_grep_mode();
                     if let Some(dir) = parent {
@@ -295,9 +295,7 @@ impl App {
             let full_path = search_root.join(&result.path);
 
             // Get filename for cursor positioning
-            let filename = full_path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string());
+            let filename = full_path.file_name().map(ToOwned::to_owned);
 
             // Get parent directory
             let target_dir = full_path.parent().map(|p| p.to_path_buf());
@@ -378,56 +376,7 @@ impl App {
     }
 
     pub(super) fn open_file_at_line(&mut self, path: &PathBuf, line: usize) -> io::Result<bool> {
-        // Restore terminal before opening editor
-        ratatui::restore();
-        // Clear screen for clean handoff to external program (fixes Windows artifacts)
-        let _ = execute!(io::stdout(), Clear(ClearType::All));
-
-        // Helper to strip Windows extended-length path prefix
-        #[cfg(target_os = "windows")]
-        fn strip_windows_prefix(path: &str) -> String {
-            path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
-        }
-        #[cfg(not(target_os = "windows"))]
-        fn strip_windows_prefix(path: &str) -> String {
-            path.to_string()
-        }
-
-        // Make path relative to work_dir if possible (helps LSP find project root)
-        let path_str = if let Ok(relative) = path.strip_prefix(&self.work_dir) {
-            relative.to_string_lossy().to_string()
-        } else {
-            strip_windows_prefix(&path.to_string_lossy())
-        };
-
-        // Open in the configured editor with work_dir as working directory.
-        // Vim-family editors get --cmd (set directory before the file loads,
-        // important for LSP) and a +line jump; others just get the path.
-        let work_dir_str = strip_windows_prefix(&self.work_dir.to_string_lossy());
-        let mut cmd = Self::command_from(&self.editor_cmd);
-        if self.editor_is_vim() {
-            cmd.arg("--cmd")
-                .arg(format!("cd {}", work_dir_str))
-                .arg(format!("+{}", line));
-        }
-        let status = cmd.arg(&path_str).current_dir(&self.work_dir).status();
-
-        // In pick mode, quit after editor closes
-        if self.pick_mode {
-            self.should_quit = true;
-            return Ok(true);
-        }
-
-        // Signal that terminal needs to be reinitialized
-        self.needs_reinit = true;
-
-        match status {
-            Ok(_) => Ok(true),
-            Err(e) => {
-                self.set_status(format!("Error opening file: {}", e));
-                Ok(true)
-            }
-        }
+        self.open_editor_selection(path, Some(line))
     }
 
     /// Poll grep results and update status
@@ -441,12 +390,22 @@ impl App {
             return false;
         };
 
-        if added {
+        if added || just_finished {
             self.refresh_grep_preview();
         }
 
         if just_finished {
-            self.set_status(format!("{} matches", count));
+            let error = self
+                .grep_state
+                .as_ref()
+                .and_then(|state| state.error.as_deref());
+            self.set_status(match error {
+                Some(error) => format!("rg: {}", error.lines().last().unwrap_or(error)),
+                None if count == crate::core::grep::RESULT_LIMIT => {
+                    format!("Showing first {count} matches")
+                }
+                None => format!("{count} matches"),
+            });
         }
 
         added
@@ -458,9 +417,18 @@ impl App {
                 // Use search_root since result.path is relative to it
                 let full_path = state.search_root.join(&result.path);
                 let line_num = result.line_num;
+                if matches!(&self.preview, Preview::File(file) if file.path == full_path && file.highlight_line == Some(line_num))
+                {
+                    return;
+                }
                 // Load preview centered around the matching line
                 let max_lines = (self.preview_height * 2).max(100);
-                let file_preview = FilePreview::load_around_line(full_path, line_num, max_lines);
+                let file_preview = FilePreview::load_around_line(
+                    full_path,
+                    line_num,
+                    result.byte_offset,
+                    max_lines,
+                );
                 self.preview = Preview::File(file_preview);
             } else {
                 self.preview = Preview::None;

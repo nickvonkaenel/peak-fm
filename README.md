@@ -297,6 +297,12 @@ trash when the operation is synced. While browsing the trash:
 
 Emptying the trash is irreversible.
 
+Cross-volume moves prepare a copy before publishing it at the destination.
+If Peak exits after retiring the source name and before publishing the copy,
+show hidden entries in the source folder and look for `.peak-fm-move-*`.
+Its `recovery.json` records the intended paths and `entry` holds the original.
+An interrupted copy can also leave a hidden `.peak-fm-copy-*` directory at the destination.
+
 ## Find, grep, and audio scan behavior
 
 Fuzzy find is built in, scans at most ten directory levels, hides hidden files

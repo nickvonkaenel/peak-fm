@@ -127,12 +127,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> io::Result<()> {
         Mode::PreviewOptions => menus::handle_preview_options(app, key),
         Mode::Git => git::handle_git(app, key),
         Mode::GitStatus { lines, scroll } => git::handle_git_status(app, key, lines, scroll),
-        Mode::GitCommit {
-            message,
-            all,
-            auto_push,
-            status,
-        } => git::handle_git_commit(app, key, message, all, auto_push, status),
+        Mode::GitCommit(draft) => git::handle_git_commit(app, key, draft),
         Mode::Audio => audio::handle_audio(app, key),
         Mode::Command => command::handle_command(app, key),
     }
@@ -225,7 +220,7 @@ fn handle_confirm(app: &mut App, key: KeyEvent, action: ConfirmAction) -> io::Re
 }
 
 fn handle_sync_confirm(app: &mut App, key: KeyEvent, scroll: usize) -> io::Result<()> {
-    let ops_count = app.pending_ops().len();
+    let ops_count = app.global_operations.all_operations().len();
 
     // Calculate max visible ops based on terminal height
     // Fixed lines: header(1) + spacing(2) + footer(1) + borders(2) + scroll indicators(2) = 8
@@ -261,7 +256,7 @@ fn handle_sync_confirm(app: &mut App, key: KeyEvent, scroll: usize) -> io::Resul
 }
 
 fn handle_quit_confirm(app: &mut App, key: KeyEvent, scroll: usize) -> io::Result<()> {
-    let ops_count = app.pending_ops().len();
+    let ops_count = app.global_operations.all_operations().len();
 
     // Calculate max visible ops based on terminal height
     // Fixed lines: header(1) + spacing(2) + footers(2) + borders(2) + scroll indicators(2) = 9

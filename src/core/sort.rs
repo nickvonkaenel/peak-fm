@@ -78,7 +78,7 @@ impl SortOption {
                 }
             }
 
-            match self {
+            let ordering = match self {
                 SortOption::Name => a_name.cmp(b_name),
                 SortOption::NameDesc => b_name.cmp(a_name),
                 SortOption::DateModified => compare_modified(b, a, b_name, a_name), // Newest first
@@ -87,7 +87,10 @@ impl SortOption {
                 SortOption::SizeAsc => compare_size(a, b, a_name, b_name), // Smallest first
                 SortOption::Extension => compare_extension(a_name, b_name),
                 SortOption::ExtensionDesc => compare_extension(b_name, a_name),
-            }
+            };
+            ordering
+                .then_with(|| b.is_dir().cmp(&a.is_dir()))
+                .then_with(|| a_name.cmp(b_name))
         });
 
         apply_permutation(entries, order);
@@ -98,15 +101,19 @@ impl SortOption {
 /// originally at `order[i]` (a gather permutation). Uses swaps, so it needs no
 /// `Clone` bound.
 fn apply_permutation<T>(slice: &mut [T], order: Vec<usize>) {
-    for i in 0..slice.len() {
-        // The element that belongs at `i` started at `order[i]`, but earlier
-        // positions may have already swapped it forward — chase it through the
-        // already-placed prefix until we find its current home.
-        let mut src = order[i];
-        while src < i {
-            src = order[src];
+    let mut destinations = vec![0; order.len()];
+    for (destination, source) in order.into_iter().enumerate() {
+        destinations[source] = destination;
+    }
+
+    for index in 0..slice.len() {
+        while destinations[index] != index {
+            let destination = destinations[index];
+            // Each swap puts one element in place and carries its destination
+            // with it. A cycle of k elements finishes in k - 1 swaps.
+            slice.swap(index, destination);
+            destinations.swap(index, destination);
         }
-        slice.swap(i, src);
     }
 }
 
@@ -150,6 +157,7 @@ mod tests {
     fn entry(name: &str, dir: bool, size: u64, modified_secs: u64) -> Entry {
         Entry {
             id: EntryId::new(),
+            native_name: None,
             name: name.to_string(),
             kind: if dir {
                 EntryKind::Directory
@@ -238,5 +246,21 @@ mod tests {
         let mut one = vec![entry("only.txt", false, 1, 1)];
         SortOption::Name.sort_entries(&mut one);
         assert_eq!(names(&one), vec!["only.txt"]);
+    }
+
+    #[test]
+    fn single_long_permutation_cycle_sorts_without_moving_ties() {
+        let mut values: Vec<_> = (1..10_000).chain([0]).collect();
+        let order: Vec<_> = (0..values.len())
+            .rev()
+            .take(1)
+            .chain(0..values.len() - 1)
+            .collect();
+        apply_permutation(&mut values, order);
+        assert!(values.into_iter().eq(0..10_000));
+
+        let mut entries = vec![entry("b.txt", false, 1, 1), entry("a.txt", false, 1, 1)];
+        SortOption::Size.sort_entries(&mut entries);
+        assert_eq!(names(&entries), ["a.txt", "b.txt"]);
     }
 }

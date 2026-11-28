@@ -10,6 +10,8 @@ pub const LAST_DIR_FILE_NAME: &str = "peak-fm-lastdir";
 pub const TRASH_INDEX_FILE_NAME: &str = ".peak-fm-origins.json";
 pub const TRASH_LOCK_FILE_NAME: &str = ".peak-fm-origins.lock";
 pub const IGNORE_FILE_NAME: &str = ".pkignore";
+pub const COPY_STAGING_PREFIX: &str = ".peak-fm-copy-";
+pub const MOVE_STAGING_PREFIX: &str = ".peak-fm-move-";
 
 /// Directory containing user-editable Peak File Manager configuration.
 pub fn config_dir() -> Option<PathBuf> {

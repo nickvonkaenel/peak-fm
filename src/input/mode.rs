@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Mode {
     #[default]
@@ -32,21 +34,25 @@ pub enum Mode {
     InfoSelect {
         selected: usize,
     }, // Display info selector popup (space+i)
-    Leader,         // Leader key menu (space)
-    PreviewOptions, // Preview options submenu (space+u)
-    Git,            // Git commands submenu (space+g)
-    GitCommit {
-        message: String,
-        all: bool,
-        auto_push: bool,
-        status: Vec<String>,
-    }, // Git commit with message input
+    Leader,                    // Leader key menu (space)
+    PreviewOptions,            // Preview options submenu (space+u)
+    Git,                       // Git commands submenu (space+g)
+    GitCommit(GitCommitDraft), // Git commit with message input
     GitStatus {
         lines: Vec<String>,
         scroll: usize,
     }, // Git status display
-    Audio,          // Audio browser mode (fsf integration)
-    Command,        // Shell command input line (`!`)
+    Audio,                     // Audio browser mode (fsf integration)
+    Command,                   // Shell command input line (`!`)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitCommitDraft {
+    pub repository: PathBuf,
+    pub message: String,
+    pub all: bool,
+    pub auto_push: bool,
+    pub status: Vec<String>,
 }
 
 /// Type of edit being applied in visual insert mode
@@ -90,7 +96,7 @@ impl Mode {
             Mode::Leader => "LEADER",
             Mode::PreviewOptions => "PREVIEW",
             Mode::Git => "GIT",
-            Mode::GitCommit { .. } => "COMMIT",
+            Mode::GitCommit(_) => "COMMIT",
             Mode::GitStatus { .. } => "STATUS",
             Mode::Audio => "AUDIO",
             Mode::Command => "COMMAND",

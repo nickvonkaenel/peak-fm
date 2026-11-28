@@ -7,9 +7,12 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 use crate::core::{DisplayInfo, SortOption};
+use crate::input::GitCommitDraft;
 
 pub(super) fn render_sort_menu(
     frame: &mut Frame,
@@ -452,32 +455,49 @@ pub(super) fn render_git_status(frame: &mut Frame, area: Rect, lines: &[String],
     frame.render_widget(paragraph, popup_area);
 }
 
-pub(super) fn render_git_commit(
-    frame: &mut Frame,
-    area: Rect,
-    message: &str,
-    all: bool,
-    auto_push: bool,
-    status: &[String],
-) {
+fn wrap_commit_input(input: &str, width: usize) -> Vec<(&str, usize)> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut columns = 0;
+    for (offset, grapheme) in input.grapheme_indices(true) {
+        let grapheme_width = grapheme.width();
+        if columns != 0 && columns + grapheme_width > width {
+            lines.push((&input[start..offset], columns));
+            start = offset;
+            columns = 0;
+        }
+        columns += grapheme_width;
+    }
+    lines.push((&input[start..], columns));
+    lines
+}
+
+pub(super) fn render_git_commit(frame: &mut Frame, area: Rect, draft: &GitCommitDraft) {
+    let GitCommitDraft {
+        repository,
+        message,
+        all,
+        auto_push,
+        status,
+    } = draft;
     // Make popup wider - 80% of screen width, min 60, max 100
     let popup_width = ((area.width as f32 * 0.8) as u16)
         .clamp(60, 100)
         .min(area.width.saturating_sub(4));
 
-    // Calculate how many lines the message will need (accounting for "> " prefix)
-    let inner_width = popup_width.saturating_sub(4) as usize; // borders + padding
-    let message_lines = if message.is_empty() {
-        1
-    } else {
-        (message.len() + 2).div_ceil(inner_width).max(1) // +2 for "> " prefix
-    };
+    let max_height = area.height.saturating_sub(4) as usize;
+    let inner_width = popup_width.saturating_sub(4) as usize;
+    if inner_width == 0 || max_height < 8 {
+        return;
+    }
 
-    // Calculate height based on status lines and message lines
-    let status_lines = status.len().clamp(1, 10); // At least 1 for "no changes" message
-    let base_height = 7; // borders(2) + empty + empty + empty + hints + padding
-    let popup_height =
-        ((base_height + status_lines + message_lines) as u16).min(area.height.saturating_sub(4));
+    let input = format!("> {message}");
+    let message_lines = wrap_commit_input(&input, inner_width);
+    let status_lines = status.len().clamp(1, 10).min(max_height - 8);
+    let visible = &message_lines[message_lines
+        .len()
+        .saturating_sub(max_height - 7 - status_lines)..];
+    let popup_height = (7 + status_lines + visible.len()) as u16;
     let popup_x = (area.width.saturating_sub(popup_width)) / 2;
     let popup_y = (area.height.saturating_sub(popup_height)) / 2;
     let popup_area = Rect::new(popup_x, popup_y, popup_width, popup_height);
@@ -485,35 +505,22 @@ pub(super) fn render_git_commit(
     // Clear the area behind the popup
     frame.render_widget(Clear, popup_area);
 
-    // Wrap message text across multiple lines
-    let mut commit_text = vec![Line::from("")];
-
-    if message.is_empty() {
-        commit_text.push(Line::from("> "));
-    } else {
-        let prefixed_message = format!("> {}", message);
-        let mut remaining = prefixed_message.as_str();
-        while !remaining.is_empty() {
-            let (line, rest) = if remaining.len() <= inner_width {
-                (remaining, "")
-            } else {
-                remaining.split_at(inner_width)
-            };
-            commit_text.push(Line::from(line.to_string()));
-            remaining = rest;
-        }
-    }
+    let mut commit_text = vec![Line::from(Span::styled(
+        repository.display().to_string(),
+        Style::default().fg(Color::DarkGray),
+    ))];
+    commit_text.extend(visible.iter().map(|(line, _)| Line::raw(*line)));
 
     commit_text.push(Line::from(""));
 
     // Add status lines with color coding
-    if status.is_empty() {
+    if status.is_empty() && status_lines > 0 {
         commit_text.push(Line::from(Span::styled(
             "  No changes to commit",
             Style::default().fg(Color::DarkGray),
         )));
     } else {
-        for line in status.iter().take(10) {
+        for line in status.iter().take(status_lines) {
             let (icon, color) = if line.starts_with("M") || line.starts_with(" M") {
                 ("~", Color::Yellow) // Modified
             } else if line.starts_with("A") || line.starts_with("??") {
@@ -527,15 +534,20 @@ pub(super) fn render_git_commit(
             };
 
             // Extract filename (after status prefix)
-            let filename = line.split_whitespace().last().unwrap_or(line);
+            let filename = if *all {
+                line.get(3..).unwrap_or(line)
+            } else {
+                line.split_once('\t')
+                    .map_or(line.as_str(), |(_, path)| path)
+            };
             commit_text.push(Line::from(vec![
                 Span::styled(format!("  {} ", icon), Style::default().fg(color)),
                 Span::raw(filename),
             ]));
         }
-        if status.len() > 10 {
+        if status.len() > status_lines {
             commit_text.push(Line::from(Span::styled(
-                format!("  ... and {} more", status.len() - 10),
+                format!("  ... and {} more", status.len() - status_lines),
                 Style::default().fg(Color::DarkGray),
             )));
         }
@@ -544,13 +556,13 @@ pub(super) fn render_git_commit(
     commit_text.push(Line::from(""));
 
     // Show hints with auto_push state
-    let enter_hint = if auto_push {
+    let enter_hint = if *auto_push {
         " commit & push  "
     } else {
         " commit  "
     };
-    let push_state = if auto_push { "[on]" } else { "[off]" };
-    let push_state_color = if auto_push {
+    let push_state = if *auto_push { "[on]" } else { "[off]" };
+    let push_state_color = if *auto_push {
         Color::Green
     } else {
         Color::DarkGray
@@ -564,7 +576,7 @@ pub(super) fn render_git_commit(
         Span::styled(push_state, Style::default().fg(push_state_color)),
     ]));
 
-    let title = if all {
+    let title = if *all {
         " Commit All "
     } else {
         " Commit Staged "
@@ -577,17 +589,23 @@ pub(super) fn render_git_commit(
     let paragraph = Paragraph::new(commit_text).block(block);
     frame.render_widget(paragraph, popup_area);
 
-    // Set cursor position (accounting for wrapped text)
-    use crossterm::cursor::SetCursorStyle;
-    use crossterm::execute;
-    use std::io::stdout;
-    let _ = execute!(stdout(), SetCursorStyle::BlinkingBar);
-
-    // Calculate cursor position based on message length and wrapping
-    let total_len = message.len() + 2; // +2 for "> " prefix
-    let cursor_line = total_len / inner_width;
-    let cursor_col = total_len % inner_width;
+    let cursor_line = visible.len() - 1;
+    let cursor_col = visible[cursor_line].1.min(inner_width);
     let cursor_x = popup_area.x + 1 + cursor_col as u16;
     let cursor_y = popup_area.y + 2 + cursor_line as u16;
     frame.set_cursor_position((cursor_x, cursor_y));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrap_commit_input;
+
+    #[test]
+    fn wraps_commit_input_at_display_column_and_grapheme_boundaries() {
+        let input = "ab界e\u{301}界";
+        assert_eq!(
+            wrap_commit_input(input, 3),
+            [("ab", 2), ("界e\u{301}", 3), ("界", 2)]
+        );
+    }
 }

@@ -32,10 +32,11 @@ impl App {
         let (start, end) = self.visual_selection_range(anchor);
 
         self.yank.clear();
+        self.yank_is_cut = false;
         for i in start..=end {
             if let Some(line) = self.current.buffer.lines.get(i) {
                 if line.id.is_some() {
-                    let path = self.current.buffer.path.join(&line.text);
+                    let path = self.current.buffer.path.join(line.filename());
                     self.yank.push((path, line.is_dir));
                 }
             }
@@ -57,7 +58,7 @@ impl App {
         for i in start..=end {
             if let Some(line) = self.current.buffer.lines.get(i) {
                 if line.id.is_some() {
-                    let path = self.current.buffer.path.join(&line.text);
+                    let path = self.current.buffer.path.join(line.filename());
                     if path.exists() {
                         // Get absolute path
                         let absolute_path = if path.is_absolute() {
@@ -102,7 +103,7 @@ impl App {
         for i in start..=end {
             if let Some(line) = self.current.buffer.lines.get(i) {
                 if line.id.is_some() {
-                    let path = self.current.buffer.path.join(&line.text);
+                    let path = self.current.buffer.path.join(line.filename());
                     // Get absolute path
                     let absolute_path = if path.is_absolute() {
                         path
@@ -153,7 +154,7 @@ impl App {
         for i in start..=end {
             if let Some(line) = self.current.buffer.lines.get(i) {
                 if line.id.is_some() {
-                    let path = self.current.buffer.path.join(&line.text);
+                    let path = self.current.buffer.path.join(line.filename());
                     self.yank.push((path.clone(), line.is_dir));
                     self.marked_files.remove(&path);
                 }
@@ -246,7 +247,7 @@ impl App {
         for i in start..=end {
             if let Some(line) = self.current.buffer.lines.get(i) {
                 if line.id.is_some() {
-                    let path = self.current.buffer.path.join(&line.text);
+                    let path = self.current.buffer.path.join(line.filename());
                     if path.exists() {
                         // Get absolute path
                         let absolute_path = if path.is_absolute() {

@@ -1,6 +1,7 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -31,10 +32,13 @@ impl ImagePreview {
     /// max_width and max_height are in terminal cells
     pub fn load(path: &Path, max_width: u16, max_height: u16) -> io::Result<Self> {
         // Load the image
-        let img = ImageReader::open(path)
-            .map_err(io::Error::other)?
-            .decode()
-            .map_err(io::Error::other)?;
+        let mut reader = ImageReader::open(path)?;
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(128 * 1024 * 1024);
+        limits.max_image_width = Some(32768);
+        limits.max_image_height = Some(32768);
+        reader.limits(limits);
+        let img = reader.decode().map_err(io::Error::other)?;
 
         // Pixels per cell (roughly 8x16 for most terminals)
         let cell_px_width = 8u32;
@@ -50,7 +54,11 @@ impl ImagePreview {
         let needs_shrink = original_width > target_px_width || original_height > target_px_height;
 
         // Resize image to fit target while maintaining aspect ratio (only shrinks, never enlarges)
-        let img = img.thumbnail(target_px_width, target_px_height);
+        let img = if needs_shrink {
+            img.thumbnail(target_px_width, target_px_height)
+        } else {
+            img
+        };
         let (width, height) = (img.width(), img.height());
 
         // Calculate cell dimensions for display (only used when shrinking)
@@ -84,21 +92,59 @@ pub struct ImageLoadResult {
     pub image: Option<ImagePreview>,
 }
 
-/// Start loading an image asynchronously
-/// Returns a receiver that will contain the result when ready
-pub fn load_image_async(
+struct Request {
     path: PathBuf,
-    max_width: u16,
-    max_height: u16,
-) -> Receiver<ImageLoadResult> {
-    let (tx, rx) = mpsc::channel();
+    width: u16,
+    height: u16,
+    sender: mpsc::Sender<ImageLoadResult>,
+}
 
-    thread::spawn(move || {
-        let image = ImagePreview::load(&path, max_width, max_height).ok();
-        let _ = tx.send(ImageLoadResult { path, image });
-    });
+#[derive(Default)]
+struct Queue {
+    next: Option<Request>,
+    running: bool,
+}
 
-    rx
+#[derive(Default)]
+pub struct ImageLoader {
+    queue: Arc<Mutex<Queue>>,
+}
+
+impl ImageLoader {
+    pub fn cancel_pending(&self) {
+        self.queue.lock().unwrap().next = None;
+    }
+
+    pub fn request(&self, path: PathBuf, width: u16, height: u16) -> Receiver<ImageLoadResult> {
+        let (sender, receiver) = mpsc::channel();
+        let mut queue = self.queue.lock().unwrap();
+        queue.next = Some(Request {
+            path,
+            width,
+            height,
+            sender,
+        });
+        if !queue.running {
+            queue.running = true;
+            let shared = self.queue.clone();
+            thread::spawn(move || loop {
+                let request = {
+                    let mut queue = shared.lock().unwrap();
+                    let Some(request) = queue.next.take() else {
+                        queue.running = false;
+                        return;
+                    };
+                    request
+                };
+                let image = ImagePreview::load(&request.path, request.width, request.height).ok();
+                let _ = request.sender.send(ImageLoadResult {
+                    path: request.path,
+                    image,
+                });
+            });
+        }
+        receiver
+    }
 }
 
 /// Encode image data using Kitty graphics protocol

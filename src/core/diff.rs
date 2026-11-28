@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use super::buffer::Buffer;
 use super::entry::EntryId;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FsOperation {
     Create {
         path: PathBuf,
@@ -24,19 +24,39 @@ pub enum FsOperation {
     },
 }
 
+impl FsOperation {
+    pub fn source(&self) -> Option<&PathBuf> {
+        match self {
+            Self::Delete { path }
+            | Self::Rename { from: path, .. }
+            | Self::Copy { from: path, .. } => Some(path),
+            Self::Create { .. } => None,
+        }
+    }
+
+    pub fn destination(&self) -> Option<&Path> {
+        match self {
+            Self::Create { path, .. }
+            | Self::Rename { to: path, .. }
+            | Self::Copy { to: path, .. } => Some(path),
+            Self::Delete { .. } => None,
+        }
+    }
+}
+
 pub fn compute_diff(buffer: &Buffer) -> Vec<FsOperation> {
     let mut ops = Vec::new();
 
-    let snapshot_by_id: HashMap<EntryId, (&str, bool)> = buffer
+    let snapshot_by_id: HashMap<EntryId, (&std::ffi::OsStr, bool)> = buffer
         .snapshot
         .iter()
-        .filter_map(|line| line.id.map(|id| (id, (line.text.as_str(), line.is_dir))))
+        .filter_map(|line| line.id.map(|id| (id, (line.filename(), line.is_dir))))
         .collect();
 
-    let current_by_id: HashMap<EntryId, (&str, bool)> = buffer
+    let current_by_id: HashMap<EntryId, (&std::ffi::OsStr, bool)> = buffer
         .lines
         .iter()
-        .filter_map(|line| line.id.map(|id| (id, (line.text.as_str(), line.is_dir))))
+        .filter_map(|line| line.id.map(|id| (id, (line.filename(), line.is_dir))))
         .collect();
 
     let snapshot_ids: HashSet<EntryId> = snapshot_by_id.keys().copied().collect();
@@ -56,7 +76,7 @@ pub fn compute_diff(buffer: &Buffer) -> Vec<FsOperation> {
         if line.id.is_none() && !line.text.is_empty() {
             if let Some(ref source) = line.move_from {
                 // This is a move operation (rename) - skip if same path (no-op)
-                let dest = buffer.path.join(&line.text);
+                let dest = buffer.path.join(line.filename());
                 if source != &dest {
                     ops.push(FsOperation::Rename {
                         from: source.clone(),
@@ -65,7 +85,7 @@ pub fn compute_diff(buffer: &Buffer) -> Vec<FsOperation> {
                 }
             } else if let Some(ref source) = line.copy_from {
                 // This is a copy operation - skip if same path (no-op)
-                let dest = buffer.path.join(&line.text);
+                let dest = buffer.path.join(line.filename());
                 if source != &dest {
                     ops.push(FsOperation::Copy {
                         from: source.clone(),
@@ -76,7 +96,7 @@ pub fn compute_diff(buffer: &Buffer) -> Vec<FsOperation> {
             } else {
                 // This is a create operation
                 ops.push(FsOperation::Create {
-                    path: buffer.path.join(&line.text),
+                    path: buffer.path.join(line.filename()),
                     is_dir: line.is_dir,
                 });
             }
@@ -144,6 +164,87 @@ pub fn topological_sort(ops: &mut Vec<FsOperation>) {
         pa.cmp(&pb)
             .then_with(|| primary_path(a).cmp(primary_path(b)))
     });
+
+    // Add the dependencies that numeric priorities cannot represent: moving
+    // an existing destination away, and creating explicit parent directories.
+    let mut movers = HashMap::new();
+    let mut deletes = HashMap::new();
+    let mut producers = HashMap::new();
+    let mut directories = HashMap::new();
+    for (index, op) in ops.iter().enumerate() {
+        if let Some(destination) = op.destination() {
+            producers.insert(destination, index);
+        }
+        match op {
+            FsOperation::Rename { from, .. } => {
+                movers.insert(from.as_path(), index);
+            }
+            FsOperation::Create { path, is_dir: true } => {
+                directories.insert(path.as_path(), index);
+            }
+            FsOperation::Delete { path } => {
+                deletes.insert(path.as_path(), index);
+            }
+            _ => {}
+        }
+    }
+    let mut waiting = vec![Vec::new(); ops.len()];
+    let mut dependencies = vec![0; ops.len()];
+    let mut precedes = |before: usize, after: usize| {
+        if before != after {
+            waiting[before].push(after);
+            dependencies[after] += 1;
+        }
+    };
+    for (index, op) in ops.iter().enumerate() {
+        let Some(destination) = op.destination() else {
+            continue;
+        };
+        if let Some(&first) = movers.get(destination) {
+            precedes(first, index);
+        }
+        for first in destination
+            .ancestors()
+            .skip(1)
+            .filter_map(|p| directories.get(p))
+        {
+            precedes(*first, index);
+        }
+        if let FsOperation::Copy { from, .. } = op {
+            let mut source_is_consumed = false;
+            for &consumer in from.ancestors().filter_map(|parent| deletes.get(parent)) {
+                precedes(index, consumer);
+                source_is_consumed = true;
+            }
+            if let Some(&consumer) = movers.get(from.as_path()) {
+                precedes(index, consumer);
+            } else if !source_is_consumed {
+                if let Some(&producer) = producers.get(from.as_path()) {
+                    precedes(producer, index);
+                }
+            }
+        }
+    }
+    let mut ready: std::collections::BTreeSet<_> =
+        (0..ops.len()).filter(|&i| dependencies[i] == 0).collect();
+    let mut ordered = Vec::with_capacity(ops.len());
+    while let Some(index) = ready.pop_first() {
+        ordered.push(ops[index].clone());
+        for &next in &waiting[index] {
+            dependencies[next] -= 1;
+            if dependencies[next] == 0 {
+                ready.insert(next);
+            }
+        }
+    }
+    // Leave cycles in the plan so validation can report their conflicts.
+    ordered.extend(
+        ops.iter()
+            .enumerate()
+            .filter(|(i, _)| dependencies[*i] != 0)
+            .map(|(_, op)| op.clone()),
+    );
+    *ops = ordered;
 }
 
 fn priority(
@@ -176,6 +277,7 @@ mod tests {
     fn line_with_id(name: &str, is_dir: bool) -> BufferLine {
         BufferLine {
             id: Some(EntryId::new()),
+            native_name: None,
             text: name.to_string(),
             is_dir,
             copy_from: None,
