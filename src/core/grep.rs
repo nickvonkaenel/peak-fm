@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -6,6 +7,99 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::paths::{COPY_STAGING_PREFIX, IGNORE_FILE_NAME, MOVE_STAGING_PREFIX};
+
+/// Encoding selected by ripgrep's default BOM detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrepEncoding {
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl GrepEncoding {
+    pub fn bom_len(self) -> u64 {
+        match self {
+            Self::Utf8 => 0,
+            Self::Utf8Bom => 3,
+            Self::Utf16Le | Self::Utf16Be => 2,
+        }
+    }
+
+    pub fn newline(self) -> &'static [u8] {
+        match self {
+            Self::Utf8 | Self::Utf8Bom => b"\n",
+            Self::Utf16Le => b"\n\0",
+            Self::Utf16Be => b"\0\n",
+        }
+    }
+}
+
+// Ripgrep reports offsets in its transcoded UTF-8 stream. Resolve UTF-16
+// line starts incrementally on the search worker, away from the UI thread.
+struct MatchFile {
+    path: PathBuf,
+    encoding: GrepEncoding,
+    reader: Option<BufReader<File>>,
+    line: usize,
+    offset: u64,
+}
+
+impl MatchFile {
+    fn open(root: &Path, path: &Path) -> Self {
+        let mut reader = File::open(root.join(path)).ok().map(BufReader::new);
+        let encoding = match reader.as_mut().and_then(|r| r.fill_buf().ok()) {
+            Some([0xff, 0xfe, ..]) => GrepEncoding::Utf16Le,
+            Some([0xfe, 0xff, ..]) => GrepEncoding::Utf16Be,
+            Some([0xef, 0xbb, 0xbf, ..]) => GrepEncoding::Utf8Bom,
+            _ => GrepEncoding::Utf8,
+        };
+        if encoding.newline().len() == 2 {
+            reader.as_mut().unwrap().consume(2);
+        } else {
+            reader = None;
+        }
+        Self {
+            path: path.to_owned(),
+            encoding,
+            reader,
+            line: 1,
+            offset: encoding.bom_len(),
+        }
+    }
+
+    fn locate(&mut self, result: &mut GrepMatch, process: &Mutex<Process>) -> io::Result<()> {
+        result.encoding = self.encoding;
+        let Some(reader) = &mut self.reader else {
+            result.byte_offset = result.byte_offset.saturating_add(self.encoding.bom_len());
+            return Ok(());
+        };
+        let newline = self.encoding.newline();
+        while self.line < result.line_num {
+            if process.lock().unwrap().cancelled {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            // Keep alignment even if a short OS read splits a code unit.
+            let mut unit = [0; 2];
+            reader.read_exact(&mut unit)?;
+            self.offset += 2;
+            self.line += usize::from(unit == newline);
+            let bytes = reader.buffer();
+            let mut consumed = 0;
+            for pair in bytes.chunks_exact(2) {
+                if self.line == result.line_num {
+                    break;
+                }
+                consumed += 2;
+                self.line += usize::from(pair == newline);
+            }
+            reader.consume(consumed);
+            self.offset += consumed as u64;
+        }
+        result.byte_offset = self.offset;
+        Ok(())
+    }
+}
 
 /// A single grep match result
 #[derive(Debug, Clone)]
@@ -16,7 +110,9 @@ pub struct GrepMatch {
     pub line_num: usize,
     /// Column number (1-indexed)
     pub col_num: usize,
+    /// Raw on-disk start of the line once resolved by the search worker.
     pub byte_offset: u64,
+    pub encoding: GrepEncoding,
     /// The matching line content
     pub line: String,
 }
@@ -366,6 +462,7 @@ fn run_ripgrep(
     let result: io::Result<()> = (|| {
         let mut path = Vec::new();
         let mut record = Vec::new();
+        let mut current_file: Option<MatchFile> = None;
         while count < RESULT_LIMIT {
             path.clear();
             record.clear();
@@ -378,7 +475,20 @@ fn run_ripgrep(
             if reader.read_until(b'\n', &mut record)? == 0 {
                 break;
             }
-            if let Some(result) = parse_match(&path, &record) {
+            if let Some(mut result) = parse_match(&path, &record) {
+                if current_file
+                    .as_ref()
+                    .is_none_or(|file| file.path != result.path)
+                {
+                    current_file = Some(MatchFile::open(root, &result.path));
+                }
+                if let Err(err) = current_file.as_mut().unwrap().locate(&mut result, &process) {
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        break;
+                    }
+                    // Keep the search result if the file was shortened during search.
+                    result.byte_offset = u64::MAX;
+                }
                 if tx.send(Ok(result)).is_err() {
                     break;
                 }
@@ -424,6 +534,7 @@ fn parse_match(path: &[u8], record: &[u8]) -> Option<GrepMatch> {
         line_num,
         col_num,
         byte_offset,
+        encoding: GrepEncoding::Utf8,
         line: String::from_utf8_lossy(content.strip_suffix(b"\r").unwrap_or(content)).into_owned(),
     })
 }
@@ -440,6 +551,72 @@ mod tests {
         assert_eq!(result.line, "key: value");
         assert!(parse_match(b"a.rs", b"bad:2:x").is_none());
         assert_eq!(parse_match(b"a.rs", b"1:2:0:\n").unwrap().line, "");
+    }
+
+    #[test]
+    fn ripgrep_bom_matches_preview_the_numbered_source_lines() {
+        use crate::core::preview::FilePreview;
+
+        if Command::new("rg").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // U+010A and U+0A01 contain a newline byte without being a newline.
+        let long_line = "Ċਁ🙂".repeat(25_000);
+        let source = format!("find first🙂\r\n{long_line}\n前🙂\r\nfind deuxième\nfin");
+        for encoding in [
+            GrepEncoding::Utf16Le,
+            GrepEncoding::Utf16Be,
+            GrepEncoding::Utf8Bom,
+        ] {
+            let name = format!("{encoding:?}.txt");
+            let raw = match encoding {
+                GrepEncoding::Utf16Le => [0xfeff]
+                    .into_iter()
+                    .chain(source.encode_utf16())
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+                GrepEncoding::Utf16Be => [0xfeff]
+                    .into_iter()
+                    .chain(source.encode_utf16())
+                    .flat_map(u16::to_be_bytes)
+                    .collect(),
+                _ => [b"\xef\xbb\xbf".as_slice(), source.as_bytes()].concat(),
+            };
+            std::fs::write(dir.path().join(name), raw).unwrap();
+        }
+        let (tx, rx) = mpsc::sync_channel(16);
+        run_ripgrep("find", dir.path(), false, &tx, Default::default()).unwrap();
+        drop(tx);
+        let matches: Vec<_> = rx.into_iter().map(Result::unwrap).collect();
+        assert_eq!(matches.len(), 6);
+        for result in matches {
+            let preview = FilePreview::load_around_line(
+                dir.path().join(result.path),
+                result.line_num,
+                result.byte_offset,
+                result.encoding,
+                4,
+            );
+            assert_eq!(preview.error, None);
+            assert!(!preview.is_binary);
+            assert_eq!(preview.highlight_line, Some(result.line_num));
+            let rows: Vec<String> = preview
+                .lines
+                .iter()
+                .map(|line| line.spans.iter().map(|(s, _)| s.as_str()).collect())
+                .collect();
+            let index = result.line_num - preview.first_line_num;
+            assert_eq!(rows[index].trim_end(), result.line);
+            if result.line_num == 4 {
+                assert_eq!(preview.first_line_num, 3);
+                assert_eq!(rows[0].trim_end(), "前🙂");
+                assert_eq!(rows[2].trim_end(), "fin");
+            } else {
+                assert_eq!(preview.first_line_num, 1);
+                assert!(rows[1].trim_end().ends_with("..."));
+            }
+        }
     }
 
     #[test]

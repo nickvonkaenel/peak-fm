@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use super::grep::GrepEncoding;
 use super::highlight::{HighlightedLine, Highlighter};
 use super::image::{is_image, ImagePreview};
 use super::pane::Pane;
@@ -72,11 +73,12 @@ impl FilePreview {
         preview
     }
 
-    /// Locate up to a quarter-page of preceding lines using rg's line-start offset.
+    /// Locate up to a quarter-page of preceding lines using the on-disk line-start offset.
     pub fn load_around_line(
         path: PathBuf,
         target_line: usize,
         offset: u64,
+        encoding: GrepEncoding,
         max_lines: usize,
     ) -> Self {
         let mut preview = Self::empty(path);
@@ -84,32 +86,63 @@ impl FilePreview {
         let result = (|| -> io::Result<()> {
             let mut file = File::open(&preview.path)?;
             // Leave at least half the page budget for the match and following lines.
-            let start = offset.saturating_sub(PAGE_BYTES / 2);
+            let bom = encoding.bom_len();
+            let newline = encoding.newline();
+            let changed = || {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "File changed since the search. Run the search again.",
+                )
+            };
+            if offset < bom
+                || offset >= file.metadata()?.len()
+                || !(offset - bom).is_multiple_of(newline.len() as u64)
+            {
+                return Err(changed());
+            }
+            let start = offset.saturating_sub(PAGE_BYTES / 2).max(bom);
             file.seek(SeekFrom::Start(start))?;
             let mut prefix = Vec::new();
             (&mut file).take(offset - start).read_to_end(&mut prefix)?;
-            if offset >= file.metadata()?.len()
-                || prefix.len() as u64 != offset - start
-                || (offset != 0 && prefix.last() != Some(&b'\n'))
+            if prefix.len() as u64 != offset - start
+                || (offset != bom && !prefix.ends_with(newline))
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "File changed since the search. Run the search again.",
-                ));
+                return Err(changed());
             }
             let mut begin = prefix.len();
             let mut before = 0;
             while begin > 0 && before < max_lines / 4 && before + 1 < target_line {
-                let previous = prefix[..begin - 1].iter().rposition(|b| *b == b'\n');
-                if previous.is_none() && start > 0 {
+                let previous = prefix[..begin - newline.len()]
+                    .chunks_exact(newline.len())
+                    .rposition(|unit| unit == newline);
+                if previous.is_none() && start > bom {
                     break;
                 }
-                begin = previous.map_or(0, |i| i + 1);
+                begin = previous.map_or(0, |i| (i + 1) * newline.len());
                 before += 1;
             }
             preview.first_line_num = target_line.saturating_sub(before);
             preview.next_offset = start + begin as u64;
-            preview.read_page(file, max_lines)
+            if newline.len() == 1 {
+                return preview.read_page(file, max_lines);
+            }
+
+            file.seek(SeekFrom::Start(preview.next_offset))?;
+            let mut raw = Vec::new();
+            file.take(PAGE_BYTES).read_to_end(&mut raw)?;
+            let units = raw.chunks_exact(2).map(|bytes| {
+                let pair = [bytes[0], bytes[1]];
+                if encoding == GrepEncoding::Utf16Le {
+                    u16::from_le_bytes(pair)
+                } else {
+                    u16::from_be_bytes(pair)
+                }
+            });
+            let decoded: String = char::decode_utf16(units)
+                .map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect();
+            preview.next_offset = 0;
+            preview.read_buffer(decoded.as_bytes(), max_lines)
         })();
         if let Err(error) = result {
             preview.error = Some(error.to_string());
@@ -131,7 +164,10 @@ impl FilePreview {
 
     fn read_page(&mut self, mut file: File, max_lines: usize) -> io::Result<()> {
         file.seek(SeekFrom::Start(self.next_offset))?;
-        let mut reader = BufReader::new(file);
+        self.read_buffer(BufReader::new(file), max_lines)
+    }
+
+    fn read_buffer(&mut self, mut reader: impl BufRead, max_lines: usize) -> io::Result<()> {
         let limit = self.next_offset.saturating_add(PAGE_BYTES);
         let mut lines = Vec::new();
         let mut prefix = Vec::new();
@@ -292,7 +328,8 @@ mod tests {
     fn grep_context_starts_from_matching_byte_offset() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(b"one\ntwo\nthree\nfour\nfive\n").unwrap();
-        let preview = FilePreview::load_around_line(file.path().to_owned(), 4, 14, 4);
+        let preview =
+            FilePreview::load_around_line(file.path().to_owned(), 4, 14, GrepEncoding::Utf8, 4);
         assert_eq!(preview.first_line_num, 3);
         assert_eq!(line(&preview, 1).trim_end(), "four");
     }
@@ -302,7 +339,13 @@ mod tests {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(b"one\ntwo\n").unwrap();
         for offset in [1, 9, 100] {
-            let preview = FilePreview::load_around_line(file.path().to_owned(), 2, offset, 4);
+            let preview = FilePreview::load_around_line(
+                file.path().to_owned(),
+                2,
+                offset,
+                GrepEncoding::Utf8,
+                4,
+            );
             assert!(preview.error.unwrap().contains("File changed"));
         }
     }

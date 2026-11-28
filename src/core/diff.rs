@@ -165,6 +165,31 @@ pub fn topological_sort(ops: &mut Vec<FsOperation>) {
             .then_with(|| primary_path(a).cmp(primary_path(b)))
     });
 
+    let (ordered, blocked) = dependency_order(ops);
+    // Keep blocked operations visible in the preview until the user resolves them.
+    *ops = ordered
+        .into_iter()
+        .chain(blocked)
+        .map(|i| ops[i].clone())
+        .collect();
+}
+
+pub(crate) fn validate_dependencies(ops: &[FsOperation]) -> Result<(), String> {
+    // Single-operation application is also used for each step of a validated batch.
+    if ops.len() < 2 {
+        return Ok(());
+    }
+    let (_, blocked) = dependency_order(ops);
+    if let Some(&index) = blocked.first() {
+        return Err(format!(
+            "A dependency cycle blocks '{}'. Split the changes into separate syncs or edit the conflicting paths.",
+            primary_path(&ops[index]).display()
+        ));
+    }
+    Ok(())
+}
+
+fn dependency_order(ops: &[FsOperation]) -> (Vec<usize>, Vec<usize>) {
     // Add the dependencies that numeric priorities cannot represent: moving
     // an existing destination away, and creating explicit parent directories.
     let mut movers = HashMap::new();
@@ -229,7 +254,7 @@ pub fn topological_sort(ops: &mut Vec<FsOperation>) {
         (0..ops.len()).filter(|&i| dependencies[i] == 0).collect();
     let mut ordered = Vec::with_capacity(ops.len());
     while let Some(index) = ready.pop_first() {
-        ordered.push(ops[index].clone());
+        ordered.push(index);
         for &next in &waiting[index] {
             dependencies[next] -= 1;
             if dependencies[next] == 0 {
@@ -237,14 +262,8 @@ pub fn topological_sort(ops: &mut Vec<FsOperation>) {
             }
         }
     }
-    // Leave cycles in the plan so validation can report their conflicts.
-    ordered.extend(
-        ops.iter()
-            .enumerate()
-            .filter(|(i, _)| dependencies[*i] != 0)
-            .map(|(_, op)| op.clone()),
-    );
-    *ops = ordered;
+    let blocked = (0..ops.len()).filter(|&i| dependencies[i] != 0).collect();
+    (ordered, blocked)
 }
 
 fn priority(

@@ -427,6 +427,7 @@ impl App {
                     full_path,
                     line_num,
                     result.byte_offset,
+                    result.encoding,
                     max_lines,
                 );
                 self.preview = Preview::File(file_preview);

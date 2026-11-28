@@ -857,7 +857,7 @@ pub fn validate_operations(ops: &[FsOperation]) -> Result<(), String> {
             _ => {}
         }
     }
-    Ok(())
+    crate::core::diff::validate_dependencies(ops)
 }
 
 pub fn apply_operations(ops: &[FsOperation]) -> io::Result<()> {
@@ -1887,9 +1887,37 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "");
     }
 
-    /// Swap rename (A → B, B → A) is fundamentally unsafe without an
-    /// intermediate. Confirm we error out cleanly rather than corrupting
-    /// either file.
+    #[test]
+    fn cyclic_copies_reject_the_whole_batch_before_applying_an_independent_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let mut ops = vec![
+            FsOperation::Copy {
+                from: a.clone(),
+                to: b.clone(),
+                is_dir: false,
+            },
+            FsOperation::Copy {
+                from: b,
+                to: a,
+                is_dir: false,
+            },
+            FsOperation::Create {
+                path: dir.path().join("independent"),
+                is_dir: false,
+            },
+        ];
+        crate::core::topological_sort(&mut ops);
+        assert!(matches!(ops.first(), Some(FsOperation::Create { .. })));
+        let error = validate_global_operations(&ops).unwrap_err();
+        assert!(error.contains("dependency cycle"), "{error}");
+        assert_eq!(apply_operations(&ops).unwrap_err().to_string(), error);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// A swap requires an intermediate path. Reject the direct swap before
+    /// changing either file.
     #[test]
     fn swap_rename_errors_cleanly() {
         let temp = TempDir::new().unwrap();
