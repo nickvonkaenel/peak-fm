@@ -7,6 +7,7 @@ use super::entry::{Entry, EntryId};
 pub struct BufferLine {
     pub id: Option<EntryId>,
     pub text: String,
+    pub native_name: Option<std::ffi::OsString>,
     pub is_dir: bool,
     pub copy_from: Option<PathBuf>, // Source path for copy operations
     pub move_from: Option<PathBuf>, // Source path for move operations (takes precedence over copy_from)
@@ -16,9 +17,22 @@ pub struct BufferLine {
 }
 
 impl BufferLine {
+    pub fn set_filename(&mut self, name: &std::ffi::OsStr) {
+        self.native_name = name.to_str().is_none().then(|| name.to_owned());
+        self.text = name.to_string_lossy().into_owned();
+    }
+
+    pub fn filename(&self) -> &std::ffi::OsStr {
+        self.native_name
+            .as_deref()
+            .filter(|raw| raw.to_string_lossy() == self.text)
+            .unwrap_or_else(|| self.text.as_ref())
+    }
+
     pub fn from_entry(entry: &Entry) -> Self {
         Self {
             id: Some(entry.id),
+            native_name: entry.native_name.clone(),
             text: entry.name.clone(),
             is_dir: entry.is_dir(),
             copy_from: None,
@@ -32,6 +46,7 @@ impl BufferLine {
     pub fn new_empty() -> Self {
         Self {
             id: None,
+            native_name: None,
             text: String::new(),
             is_dir: false,
             copy_from: None,
@@ -45,6 +60,7 @@ impl BufferLine {
     pub fn new_copy(name: String, is_dir: bool, source: PathBuf) -> Self {
         Self {
             id: None,
+            native_name: None,
             text: name,
             is_dir,
             copy_from: Some(source),
@@ -58,6 +74,7 @@ impl BufferLine {
     pub fn new_move(name: String, is_dir: bool, source: PathBuf) -> Self {
         Self {
             id: None,
+            native_name: None,
             text: name,
             is_dir,
             copy_from: None,

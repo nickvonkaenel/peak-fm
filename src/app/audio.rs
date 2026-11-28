@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::time::{Duration, Instant};
 
+use crate::core::audio::worker::LatestWorker;
 use crate::core::audio::{
     AnalyzerConfig, AnalyzerFrame, AudioPlayer, Database, Metadata, SpectrumAnalyzer, WaveformData,
 };
@@ -88,8 +89,8 @@ pub struct AudioModeState {
     pub normalize_gain: f32, // Calculated gain for normalization
 
     // Waveform background generation
-    waveform_sender: Sender<(PathBuf, WaveformData, Duration)>,
-    waveform_receiver: Receiver<(PathBuf, WaveformData, Duration)>,
+    waveform_worker: LatestWorker<PathBuf, Result<WaveformData, String>>,
+    waveform_path: Option<(PathBuf, Option<(std::time::SystemTime, u64)>)>,
 
     // Status
     pub status_message: Option<String>,
@@ -126,7 +127,9 @@ impl AudioModeState {
         volume: f32,
         analyzer_gradient: bool,
     ) -> Self {
-        let (waveform_sender, waveform_receiver) = channel();
+        let waveform_worker = LatestWorker::new(|path: PathBuf, cancelled| {
+            WaveformData::generate_with_cache(&path, 400, cancelled)
+        });
         let player = AudioPlayer::new();
 
         // Convert linear amplitude to dB: dB = 20 * log10(amplitude)
@@ -158,8 +161,8 @@ impl AudioModeState {
             volume_db,
             pitch_semitones: 0.0,
             normalize_gain: 1.0,
-            waveform_sender,
-            waveform_receiver,
+            waveform_worker,
+            waveform_path: None,
             status_message: None,
             status_time: None,
             scan_root,
@@ -410,21 +413,19 @@ impl AudioModeState {
 
     /// Poll for waveform generation results
     pub fn poll_waveform(&mut self) {
-        while let Ok((path, waveform, _elapsed)) = self.waveform_receiver.try_recv() {
-            // Apply if it matches the currently selected file
-            if let Some(selected_file) = self.selected_file() {
-                if selected_file.path == path {
-                    // Calculate normalization gain from waveform (-1 dB target)
-                    // -1 dB = 10^(-1/20) ≈ 0.8913
-                    let target_db = -1.0;
-                    let target_amplitude = 10.0_f32.powf(target_db / 20.0);
-                    self.normalize_gain = waveform.calculate_normalize_gain(target_amplitude);
-                    self.current_waveform = Some(waveform);
-
-                    // Update volume to apply normalization if enabled
-                    self.update_volume();
-                }
+        if let Some(player) = &self.player {
+            if let Err(err) = player.poll_seek() {
+                self.set_status(format!("Seek failed: {err}"));
             }
+        }
+        match self.waveform_worker.take() {
+            Some(Ok(waveform)) => {
+                self.normalize_gain = waveform.calculate_normalize_gain(10.0_f32.powf(-1.0 / 20.0));
+                self.current_waveform = Some(waveform);
+                self.update_volume();
+            }
+            Some(Err(_)) => self.waveform_path = None,
+            None => {}
         }
     }
 
@@ -833,59 +834,11 @@ impl AudioModeState {
             // Convert semitones to ratio: 2^(semitones/12)
             let ratio = 2.0_f32.powf(self.pitch_semitones / 12.0);
 
-            // If playing or paused, restart playback immediately to apply pitch
-            if player.is_playing() || player.is_paused() {
-                let was_playing = player.is_playing();
-
-                // Get current content position BEFORE pausing
-                let content_position = player.get_position();
-
-                // Pause to freeze position (prevents position from advancing during restart)
-                if was_playing {
-                    player.pause();
-                }
-
-                // Update pitch
-                player.set_pitch(ratio);
-
-                // Get original file duration and clamp to avoid seeking past the end
-                let original_duration = if let Some(waveform) = &self.current_waveform {
-                    waveform
-                        .duration
-                        .or_else(|| self.current_metadata.as_ref().and_then(|m| m.duration))
-                } else if let Some(metadata) = &self.current_metadata {
-                    metadata.duration
-                } else {
-                    None
-                };
-
-                let safe_position = if let Some(original_duration) = original_duration {
-                    // Cap at 99% of original duration to avoid edge cases
-                    let max_position =
-                        Duration::from_secs_f32(original_duration.as_secs_f32() * 0.99);
-                    if content_position > max_position {
-                        max_position
-                    } else {
-                        content_position
-                    }
-                } else {
-                    content_position
-                };
-
-                // Restart playback at the content position
-                if let Some(file) = player.current_file() {
-                    // Ignore errors during restart - just continue
-                    let _ = player.play(file);
-                    let _ = player.seek(safe_position);
-
-                    // Resume if it was playing
-                    if was_playing {
-                        player.resume();
-                    }
-                }
-            } else {
-                // Not playing, just update pitch
-                player.set_pitch(ratio);
+            let active = player.is_playing() || player.is_paused();
+            let position = player.get_position();
+            player.set_pitch(ratio);
+            if active {
+                player.seek(position);
             }
         }
     }
@@ -898,10 +851,6 @@ impl AudioModeState {
         // Start playback if not playing
         if was_stopped {
             self.play_selected();
-            // If it was stopped, just go to the beginning (first region)
-            if let Some(player) = &self.player {
-                let _ = player.seek(std::time::Duration::from_secs(0));
-            }
             return;
         }
 
@@ -927,7 +876,7 @@ impl AudioModeState {
             .unwrap_or(0.0); // Loop to beginning if no next region found
 
         let new_pos = std::time::Duration::from_secs_f32(next_ratio * duration.as_secs_f32());
-        let _ = player.seek(new_pos);
+        player.seek(new_pos);
     }
 
     /// Seek to previous region (skip back past silence), loop to end if at start
@@ -938,10 +887,6 @@ impl AudioModeState {
         // Start playback if not playing
         if was_stopped {
             self.play_selected();
-            // If it was stopped, just go to the beginning (first region)
-            if let Some(player) = &self.player {
-                let _ = player.seek(std::time::Duration::from_secs(0));
-            }
             return;
         }
 
@@ -976,7 +921,7 @@ impl AudioModeState {
             };
 
         let new_pos = std::time::Duration::from_secs_f32(prev_ratio * duration.as_secs_f32());
-        let _ = player.seek(new_pos);
+        player.seek(new_pos);
     }
 
     /// Check for silence and skip if in auto-skip mode
@@ -995,7 +940,7 @@ impl AudioModeState {
             };
 
         // Only check during active playback
-        if !player.is_playing() {
+        if !player.is_playing() || player.is_seeking() {
             return;
         }
 
@@ -1027,7 +972,7 @@ impl AudioModeState {
                 if next_ratio < 0.99 {
                     let new_pos =
                         std::time::Duration::from_secs_f32(next_ratio * duration.as_secs_f32());
-                    let _ = player.seek(new_pos);
+                    player.seek(new_pos);
                     // Reset check timer after seeking
                     self.last_silence_check = Some(std::time::Instant::now());
                 }
@@ -1254,35 +1199,30 @@ impl AudioModeState {
             if self.show_waveform {
                 self.generate_waveform_for_file(&path);
             }
+        } else {
+            self.selected_metadata = None;
+            if !self.is_playing() && !self.is_paused() {
+                self.waveform_worker.replace(None);
+                self.waveform_path = None;
+                self.current_waveform = None;
+                self.current_metadata = None;
+            }
         }
     }
 
     fn generate_waveform_for_file(&mut self, path: &PathBuf) {
-        // Try cache first
-        if let Some(cached) = WaveformData::load_from_cache(path) {
-            // Calculate normalization gain from cached waveform (-1 dB target)
-            // -1 dB = 10^(-1/20) ≈ 0.8913
-            let target_db = -1.0;
-            let target_amplitude = 10.0_f32.powf(target_db / 20.0);
-            self.normalize_gain = cached.calculate_normalize_gain(target_amplitude);
-            self.current_waveform = Some(cached);
-            // Update volume to apply normalization if enabled
-            self.update_volume();
+        let stamp = std::fs::metadata(path)
+            .ok()
+            .and_then(|stat| Some((stat.modified().ok()?, stat.len())));
+        let request = (path.clone(), stamp);
+        if self.waveform_path.as_ref() == Some(&request) {
             return;
         }
-
-        // Generate in background
-        let path_clone = path.clone();
-        let sender = self.waveform_sender.clone();
-        std::thread::spawn(move || {
-            let start = Instant::now();
-            if let Ok(waveform) =
-                WaveformData::generate_with_cache(&path_clone, 400, &sender, false)
-            {
-                let elapsed = start.elapsed();
-                let _ = sender.send((path_clone, waveform, elapsed));
-            }
-        });
+        self.current_waveform = None;
+        self.normalize_gain = 1.0;
+        self.update_volume();
+        self.waveform_path = Some(request);
+        self.waveform_worker.replace(Some(path.clone()));
     }
 
     /// Adjust scroll offset to keep selection visible
@@ -1434,43 +1374,43 @@ fn build_database_silent(
     root: &PathBuf,
     status_sender: Sender<String>,
 ) -> Result<(std::time::Duration, usize, usize), String> {
+    use std::fs;
+    let db_path = get_db_path(root).ok_or_else(|| "No database path".to_string())?;
+    if let Some(parent) = db_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let db = Database::open(&db_path)?;
+    build_audio_index(root, status_sender, db)
+}
+
+fn build_audio_index(
+    root: &std::path::Path,
+    status_sender: Sender<String>,
+    db: Database,
+) -> Result<(Duration, usize, usize), String> {
     use crate::core::audio::{AudioFileRecord, MinimalMetadata};
     use ignore::WalkBuilder;
     use std::collections::HashSet;
-    use std::fs;
-    use std::sync::mpsc::channel;
     use std::sync::Arc;
-    use std::time::Instant;
-
     let start_time = Instant::now();
-
-    // Open/create database
-    let db_path = get_db_path(root).ok_or_else(|| "No database path".to_string())?;
-    if let Some(parent) = db_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let db = Database::open(&db_path).map_err(|_| "Failed to open database".to_string())?;
-    let _ = db.set_pragmas();
-
-    // Validity keys of everything already cached, shared with the walker threads.
-    let existing = Arc::new(db.path_index().unwrap_or_default());
-
-    // An interrupted sync must not read as a complete index on the next load.
-    let _ = db.mark_incomplete();
-    let _ = db.begin_transaction();
+    db.set_pragmas()?;
+    db.mark_incomplete()?;
+    db.begin_transaction()?;
+    let existing = Arc::new(db.path_index()?);
 
     enum SyncMessage {
         /// File matches its cached row - nothing to write.
         Unchanged(String),
+        WalkError(String),
         /// New or changed file with freshly extracted metadata.
         Extracted(AudioFileRecord),
     }
 
     // Use parallel walker for faster file discovery and metadata extraction
-    let (record_sender, record_receiver) = channel::<SyncMessage>();
+    let (record_sender, record_receiver) = sync_channel::<SyncMessage>(512);
 
     // Spawn walker thread that processes files in parallel
-    let root_clone = root.clone();
+    let root_clone = root.to_owned();
     let existing_for_walker = Arc::clone(&existing);
     let walker_handle = std::thread::spawn(move || {
         let num_threads = std::thread::available_parallelism()
@@ -1492,7 +1432,10 @@ fn build_database_silent(
 
                 let entry = match entry {
                     Ok(e) => e,
-                    Err(_) => return WalkState::Continue,
+                    Err(err) => {
+                        let _ = tx.send(SyncMessage::WalkError(err.to_string()));
+                        return WalkState::Quit;
+                    }
                 };
 
                 let path = entry.path();
@@ -1516,18 +1459,21 @@ fn build_database_silent(
                 let path_str = path.to_string_lossy().to_string();
 
                 // One stat replaces open+parse when the validity key matches.
-                let stat = entry.metadata().ok();
-                let size = stat.as_ref().map(|m| m.len() as i64);
+                let stat = match entry.metadata() {
+                    Ok(stat) => stat,
+                    Err(err) => {
+                        let _ = tx.send(SyncMessage::WalkError(err.to_string()));
+                        return WalkState::Quit;
+                    }
+                };
+                let size = Some(stat.len() as i64);
                 let mtime_ns = stat
-                    .as_ref()
-                    .and_then(|m| m.modified().ok())
+                    .modified()
+                    .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_nanos() as i64);
 
-                if size.is_some()
-                    && mtime_ns.is_some()
-                    && existing.get(&path_str) == Some(&(size, mtime_ns))
-                {
+                if mtime_ns.is_some() && existing.get(&path_str) == Some(&(size, mtime_ns)) {
                     if tx.send(SyncMessage::Unchanged(path_str)).is_err() {
                         return WalkState::Quit;
                     }
@@ -1570,6 +1516,7 @@ fn build_database_silent(
     while let Ok(message) = record_receiver.recv() {
         file_count += 1;
         match message {
+            SyncMessage::WalkError(err) => return Err(err),
             SyncMessage::Unchanged(path) => {
                 seen.insert(path);
             }
@@ -1585,21 +1532,21 @@ fn build_database_silent(
             let _ = status_sender.send(format!("PROGRESS:{}", file_count));
         }
 
-        // Insert and commit every 500 files
+        // Flush records in batches inside the rebuild transaction
         if batch.len() >= 500 {
-            let _ = db.upsert_files_batch(&batch);
+            db.upsert_files_batch(&batch)?;
             batch.clear();
-            let _ = db.commit_transaction();
-            let _ = db.begin_transaction();
         }
     }
 
     // Wait for walker to finish
-    let _ = walker_handle.join();
+    walker_handle
+        .join()
+        .map_err(|_| "Audio index walker panicked")?;
 
     // Insert remaining files
     if !batch.is_empty() {
-        let _ = db.upsert_files_batch(&batch);
+        db.upsert_files_batch(&batch)?;
     }
 
     // Drop rows for files that disappeared since the last sync
@@ -1608,10 +1555,44 @@ fn build_database_silent(
         .filter(|path| !seen.contains(*path))
         .cloned()
         .collect();
-    let _ = db.delete_paths(&stale);
+    db.delete_paths(&stale)?;
 
-    let _ = db.commit_transaction();
-    let _ = db.mark_complete();
+    db.mark_complete()?;
+    db.commit_transaction()?;
 
     Ok((start_time.elapsed(), file_count, updated_count))
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    #[test]
+    fn failed_write_or_walk_preserves_rows_and_leaves_index_incomplete() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("recordings");
+        std::fs::create_dir(&root).unwrap();
+        let db_path = temp.path().join("index.db");
+        let path = root.join("original.wav");
+        std::fs::write(&path, b"one").unwrap();
+        let sync = || build_audio_index(&root, channel().0, Database::open(&db_path).unwrap());
+        sync().unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::write(root.join("replacement.wav"), b"two").unwrap();
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_write BEFORE INSERT ON audio_files
+             BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;",
+            )
+            .unwrap();
+        assert!(sync().unwrap_err().contains("fixture write failure"));
+        let db = Database::open(&db_path).unwrap();
+        assert!(!db.is_complete().unwrap());
+        assert_eq!(db.get_all_files().unwrap()[0].file_name, "original.wav");
+        std::fs::rename(&root, temp.path().join("moved")).unwrap();
+        assert!(sync().is_err());
+        assert!(!db.is_complete().unwrap());
+        assert_eq!(db.get_all_files().unwrap()[0].file_name, "original.wav");
+    }
 }

@@ -4,54 +4,18 @@ use std::path::PathBuf;
 use super::buffer::Buffer;
 use super::{compute_diff, topological_sort, BufferLine, FsOperation};
 
-/// Signature for deduplicating operations
-#[derive(Hash, Eq, PartialEq, Clone, Debug)]
-struct OperationSignature {
-    kind: OperationKind,
-    primary_path: PathBuf,
-    secondary_path: Option<PathBuf>,
-}
+use super::entry::FileIdentity;
 
-#[derive(Hash, Eq, PartialEq, Clone, Copy, Debug)]
-enum OperationKind {
-    Create,
-    Delete,
-    Rename,
-    Copy,
-}
-
-impl OperationSignature {
-    fn from_operation(op: &FsOperation) -> Self {
-        match op {
-            FsOperation::Create { path, .. } => Self {
-                kind: OperationKind::Create,
-                primary_path: path.clone(),
-                secondary_path: None,
-            },
-            FsOperation::Delete { path } => Self {
-                kind: OperationKind::Delete,
-                primary_path: path.clone(),
-                secondary_path: None,
-            },
-            FsOperation::Rename { from, to } => Self {
-                kind: OperationKind::Rename,
-                primary_path: from.clone(),
-                secondary_path: Some(to.clone()),
-            },
-            FsOperation::Copy { from, to, .. } => Self {
-                kind: OperationKind::Copy,
-                primary_path: from.clone(),
-                secondary_path: Some(to.clone()),
-            },
-        }
+fn source(op: &FsOperation) -> Option<&PathBuf> {
+    match op {
+        FsOperation::Delete { path }
+        | FsOperation::Rename { from: path, .. }
+        | FsOperation::Copy { from: path, .. } => Some(path),
+        FsOperation::Create { .. } => None,
     }
 }
 
-/// Metadata for tracking operations
-#[derive(Clone, Debug)]
-struct OperationMetadata {
-    origin_dir: PathBuf,
-}
+type SourceOrigins = HashMap<PathBuf, (Option<FileIdentity>, Option<BufferLine>)>;
 
 /// Global store for pending filesystem operations across all directories
 #[derive(Default)]
@@ -59,14 +23,14 @@ pub struct GlobalOperationStore {
     /// Operations grouped by directory
     operations_by_dir: HashMap<PathBuf, Vec<FsOperation>>,
     /// Metadata for tracking
-    metadata: HashMap<OperationSignature, OperationMetadata>,
+    origins: HashMap<PathBuf, SourceOrigins>,
 }
 
 impl GlobalOperationStore {
     pub fn new() -> Self {
         Self {
             operations_by_dir: HashMap::new(),
-            metadata: HashMap::new(),
+            origins: HashMap::new(),
         }
     }
 
@@ -74,27 +38,68 @@ impl GlobalOperationStore {
     pub fn capture_from_buffer(&mut self, dir: &PathBuf, buffer: &Buffer) {
         let ops = compute_diff(buffer);
 
+        let mut previous = self.origins.remove(dir).unwrap_or_default();
         if ops.is_empty() {
-            // No operations - remove this directory from the store if it exists
             self.operations_by_dir.remove(dir);
-            // Clean up metadata for this directory
-            self.metadata.retain(|_, meta| &meta.origin_dir != dir);
             return;
         }
-
-        // Store operations for this directory
-        self.operations_by_dir.insert(dir.clone(), ops.clone());
-
-        // Update metadata
-        for op in ops {
-            let sig = OperationSignature::from_operation(&op);
-            self.metadata.insert(
-                sig,
-                OperationMetadata {
-                    origin_dir: dir.clone(),
-                },
-            );
+        let mut origins = HashMap::new();
+        for path in ops.iter().filter_map(source) {
+            let origin = previous.remove(path).unwrap_or_else(|| {
+                let line = buffer
+                    .snapshot
+                    .iter()
+                    .find(|line| dir.join(line.filename()) == *path);
+                let identity = line
+                    .and_then(|line| line.id?.identity())
+                    .or_else(|| FileIdentity::from_metadata(&path.symlink_metadata().ok()?));
+                (identity, line.cloned())
+            });
+            origins.entry(path.clone()).or_insert(origin);
         }
+        self.origins.insert(dir.clone(), origins);
+        self.operations_by_dir.insert(dir.clone(), ops);
+    }
+
+    pub fn check_sources(&self) -> std::io::Result<()> {
+        for origins in self.origins.values() {
+            for (path, (expected, _)) in origins {
+                if let Some(expected) = expected {
+                    if FileIdentity::from_metadata(&path.symlink_metadata()?) != Some(*expected) {
+                        return Err(std::io::Error::other(format!(
+                            "Staged source was replaced: {}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish_prefix(&mut self, applied: &[FsOperation]) {
+        let applied: std::collections::HashSet<_> = applied.iter().collect();
+        let moved: std::collections::HashSet<_> = applied
+            .iter()
+            .filter_map(|op| match op {
+                FsOperation::Rename { from, .. } => Some(from),
+                _ => None,
+            })
+            .collect();
+        for (dir, ops) in &mut self.operations_by_dir {
+            ops.retain(|op| {
+                !applied.contains(op)
+                    && !matches!(op, FsOperation::Delete { path } if moved.contains(path))
+            });
+            if let Some(origins) = self.origins.get_mut(dir) {
+                let remaining: std::collections::HashSet<_> =
+                    ops.iter().filter_map(source).collect();
+                origins.retain(|path, _| remaining.contains(path));
+            }
+        }
+        self.operations_by_dir.retain(|_, ops| !ops.is_empty());
+        self.origins
+            .retain(|dir, _| self.operations_by_dir.contains_key(dir));
     }
 
     /// Get all operations across all directories
@@ -110,7 +115,7 @@ impl GlobalOperationStore {
         // Resolve cross-directory move conflicts:
         // If we have Delete(A/file) and Rename(A/file -> B/file),
         // remove the Delete since Rename will handle the move
-        let renames: Vec<PathBuf> = all_ops
+        let renames: std::collections::HashSet<PathBuf> = all_ops
             .iter()
             .filter_map(|op| {
                 if let FsOperation::Rename { from, .. } = op {
@@ -158,7 +163,7 @@ impl GlobalOperationStore {
     /// Clear all pending operations
     pub fn clear(&mut self) {
         self.operations_by_dir.clear();
-        self.metadata.clear();
+        self.origins.clear();
     }
 
     /// Restore buffer state from pending operations
@@ -170,95 +175,67 @@ impl GlobalOperationStore {
             return;
         }
 
-        // Start with fresh snapshot from filesystem
-        let mut lines = buffer.snapshot.clone();
-
-        // Apply each pending operation to reconstruct edited state
-        for op in ops {
-            match op {
-                FsOperation::Delete { ref path } => {
-                    // Remove the line that matches this path
-                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    lines.retain(|line| line.text != name);
-                }
-                FsOperation::Create { ref path, is_dir } => {
-                    // Add a new empty line
-                    let name = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let mut line = BufferLine::new_empty();
-                    line.text = name;
-                    line.is_dir = is_dir;
-                    lines.push(line);
-                }
-                FsOperation::Rename { ref from, ref to } => {
-                    let old_name = from.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    let new_name = to
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_string();
-
-                    let from_dir = from.parent();
-                    let to_dir = to.parent();
-                    let buf_dir = Some(buffer.path.as_path());
-
-                    if from_dir == buf_dir && to_dir == buf_dir {
-                        // Same-directory rename: update the existing line in place,
-                        // keyed by full path equality (not just filename) so duplicate
-                        // names from other operations cannot accidentally match.
-                        if let Some(line) = lines.iter_mut().find(|l| l.text == old_name) {
-                            line.text = new_name;
-                        }
-                    } else if to_dir == buf_dir {
-                        // Cross-directory move INTO this directory: append a move line.
-                        // The source path is preserved verbatim so compute_diff can
-                        // round-trip it back to the same Rename operation.
-                        let is_dir = from.is_dir();
-                        let line = BufferLine::new_move(new_name, is_dir, from.clone());
-                        lines.push(line);
-                    } else if from_dir == buf_dir {
-                        // Cross-directory move OUT of this directory: remove the
-                        // source line so the buffer reflects the file leaving.
-                        lines.retain(|l| l.text != old_name);
+        // Keep staged sources visible in the snapshot even if a filter or an
+        // external change removed them from the directory listing.
+        if let Some(origins) = self.origins.get(dir) {
+            for (path, (_, original)) in origins {
+                if let Some(line) = original {
+                    if !buffer
+                        .snapshot
+                        .iter()
+                        .any(|l| dir.join(l.filename()) == *path)
+                    {
+                        buffer.snapshot.push(line.clone());
                     }
-                    // else: rename doesn't involve this directory — ignore.
-                }
-                FsOperation::Copy {
-                    ref from,
-                    ref to,
-                    is_dir,
-                } => {
-                    // Add a copy line
-                    let name = to
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let line = BufferLine::new_copy(name, is_dir, from.clone());
-                    lines.push(line);
                 }
             }
+        }
+        let mut lines = buffer.snapshot.clone();
+        let source_id = |path: &PathBuf| {
+            buffer
+                .snapshot
+                .iter()
+                .find(|l| dir.join(l.filename()) == *path)
+                .and_then(|l| l.id)
+        };
+        for op in ops {
+            let (dest, mut line) = match op {
+                FsOperation::Delete { path } => {
+                    if let Some(id) = source_id(&path) {
+                        lines.retain(|l| l.id != Some(id));
+                    }
+                    continue;
+                }
+                FsOperation::Create { path, is_dir } => {
+                    let mut line = BufferLine::new_empty();
+                    line.is_dir = is_dir;
+                    (path, line)
+                }
+                FsOperation::Copy { from, to, is_dir } => {
+                    (to, BufferLine::new_copy(String::new(), is_dir, from))
+                }
+                FsOperation::Rename { from, to } => {
+                    if let Some(id) = source_id(&from) {
+                        if let Some(index) = lines.iter().position(|line| line.id == Some(id)) {
+                            let line = lines.remove(index);
+                            if to.starts_with(dir) {
+                                let mut line = line;
+                                line.set_filename(to.strip_prefix(dir).unwrap().as_os_str());
+                                lines.insert(index, line);
+                            }
+                            continue;
+                        }
+                    }
+                    let is_dir = from.is_dir();
+                    (to, BufferLine::new_move(String::new(), is_dir, from))
+                }
+            };
+            line.set_filename(dest.strip_prefix(dir).unwrap_or(&dest).as_os_str());
+            lines.push(line);
         }
 
         // Update buffer with reconstructed state
         buffer.lines = lines;
-    }
-
-    /// Get a summary of operations grouped by directory
-    pub fn get_summary(&self) -> Vec<(PathBuf, Vec<FsOperation>)> {
-        let mut summary: Vec<_> = self
-            .operations_by_dir
-            .iter()
-            .map(|(dir, ops)| (dir.clone(), ops.clone()))
-            .collect();
-
-        // Sort by directory path for consistent display
-        summary.sort_by(|a, b| a.0.cmp(&b.0));
-
-        summary
     }
 }
 
@@ -272,6 +249,7 @@ mod tests {
     fn line_with_id(name: &str, is_dir: bool) -> BufferLine {
         BufferLine {
             id: Some(EntryId::new()),
+            native_name: None,
             text: name.to_string(),
             is_dir,
             copy_from: None,

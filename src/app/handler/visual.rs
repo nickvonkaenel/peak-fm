@@ -144,7 +144,7 @@ pub(super) fn handle_visual(app: &mut App, key: KeyEvent, anchor: usize) -> io::
             for i in start..=end {
                 if let Some(line) = app.current.buffer.lines.get(i) {
                     if line.id.is_some() {
-                        let path = app.current.buffer.path.join(&line.text);
+                        let path = app.current.buffer.path.join(line.filename());
                         if app.marked_files.contains(&path) {
                             app.marked_files.remove(&path);
                         } else {

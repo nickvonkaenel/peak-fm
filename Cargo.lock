@@ -1430,6 +1430,8 @@ dependencies = [
  "syntect",
  "tempfile",
  "two-face",
+ "unicode-segmentation",
+ "unicode-width 0.2.0",
  "windows 0.58.0",
 ]
 

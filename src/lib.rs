@@ -18,7 +18,9 @@ use std::time::Duration;
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::execute;
-use crossterm::terminal::{enable_raw_mode, EnterAlternateScreen};
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
@@ -134,35 +136,53 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> io::Result<Args> {
     })
 }
 
+struct TerminalSession;
+
+impl TerminalSession {
+    fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        let session = Self;
+        execute!(stdout(), EnterAlternateScreen)?;
+        Ok(session)
+    }
+
+    fn restore() {
+        let _ = disable_raw_mode();
+        let _ = execute!(
+            stdout(),
+            LeaveAlternateScreen,
+            SetCursorStyle::DefaultUserShape,
+            crossterm::cursor::Show
+        );
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        Self::restore();
+    }
+}
+
 pub fn run_cli() -> io::Result<()> {
     let args = parse_args()?;
+    let mut app = App::new(args.path, args.pick, args.nvim, args.select, args.cwd)?;
 
     // Restore the terminal before the default panic output runs. Without
     // this, any panic leaves the user's shell in raw mode inside the
     // alternate screen, with the panic message invisible.
     let default_panic_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
-        let _ = disable_raw_mode();
-        let _ = execute!(
-            io::stdout(),
-            LeaveAlternateScreen,
-            SetCursorStyle::DefaultUserShape,
-            crossterm::cursor::Show
-        );
+        TerminalSession::restore();
         default_panic_hook(info);
     }));
 
     // Enable raw mode and alternate screen with true color support
-    enable_raw_mode()?;
-    let mut stdout = stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    let session = TerminalSession::enter()?;
 
     // Create terminal with crossterm backend
-    let backend = CrosstermBackend::new(stdout);
+    let backend = CrosstermBackend::new(stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
-    let mut app = App::new(args.path, args.pick, args.nvim, args.select, args.cwd)?;
 
     // Start in requested mode
     if args.search {
@@ -177,15 +197,7 @@ pub fn run_cli() -> io::Result<()> {
 
     let result = run(&mut terminal, &mut app);
 
-    // Restore terminal
-    use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
-    let _ = disable_raw_mode();
-    let _ = execute!(
-        io::stdout(),
-        LeaveAlternateScreen,
-        SetCursorStyle::DefaultUserShape,
-        crossterm::cursor::Show
-    );
+    drop(session);
 
     // Output nvim result if in nvim mode
     if let Some(action) = &app.nvim_result {
@@ -274,6 +286,7 @@ fn write_last_dir(path: &std::path::Path, contents: &str) {
 }
 
 fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> io::Result<()> {
+    let mut last_blinking_cursor = None;
     loop {
         // Check if terminal needs to be reinitialized (after opening editor)
         if app.needs_reinit {
@@ -281,6 +294,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> 
             enable_raw_mode()?;
             execute!(io::stdout(), EnterAlternateScreen)?;
             terminal.clear()?;
+            last_blinking_cursor = None;
             app.needs_reinit = false;
             // Refresh preview in case file was modified
             app.refresh_preview();
@@ -308,16 +322,22 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> 
         ui::render_pending_image();
 
         // Set cursor style based on mode (after frame is rendered to avoid flicker)
-        let cursor_style = if app.find_state.is_some()
+        let blinking_cursor = app.find_state.is_some()
             || app.grep_state.is_some()
             || app.audio_state.is_some()
-            || matches!(app.mode, Mode::Insert | Mode::Search(_) | Mode::Command)
-        {
-            SetCursorStyle::BlinkingBar
-        } else {
-            SetCursorStyle::DefaultUserShape
-        };
-        let _ = execute!(stdout(), cursor_style);
+            || matches!(
+                app.mode,
+                Mode::Insert | Mode::Search(_) | Mode::Command | Mode::GitCommit(_)
+            );
+        if last_blinking_cursor != Some(blinking_cursor) {
+            let cursor_style = if blinking_cursor {
+                SetCursorStyle::BlinkingBar
+            } else {
+                SetCursorStyle::DefaultUserShape
+            };
+            execute!(stdout(), cursor_style)?;
+            last_blinking_cursor = Some(blinking_cursor);
+        }
 
         // Use 60 FPS (16ms) when audio is playing for smooth visualizations, otherwise 20 FPS (50ms)
         let is_audio_playing = app

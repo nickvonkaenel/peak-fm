@@ -34,6 +34,7 @@ fn enumerate_volumes() -> Vec<Entry> {
     // Always include root filesystem
     volumes.push(Entry {
         id: EntryId::new(),
+        native_name: None,
         name: "/".to_string(),
         kind: EntryKind::Directory,
         size: None,
@@ -59,6 +60,7 @@ fn enumerate_volumes() -> Vec<Entry> {
                 let name = path.to_string_lossy().to_string();
                 volumes.push(Entry {
                     id: EntryId::new(),
+                    native_name: None,
                     name,
                     kind: EntryKind::Directory,
                     size: None,
@@ -80,6 +82,7 @@ fn enumerate_volumes() -> Vec<Entry> {
     // Root filesystem
     volumes.push(Entry {
         id: EntryId::new(),
+        native_name: None,
         name: "/".to_string(),
         kind: EntryKind::Directory,
         size: None,
@@ -90,6 +93,7 @@ fn enumerate_volumes() -> Vec<Entry> {
     // Home directory
     volumes.push(Entry {
         id: EntryId::new(),
+        native_name: None,
         name: "/home".to_string(),
         kind: EntryKind::Directory,
         size: None,
@@ -105,6 +109,7 @@ fn enumerate_volumes() -> Vec<Entry> {
                 let name = format!("/mnt/{}", entry.file_name().to_string_lossy());
                 volumes.push(Entry {
                     id: EntryId::new(),
+                    native_name: None,
                     name,
                     kind: EntryKind::Directory,
                     size: None,
@@ -125,6 +130,7 @@ fn enumerate_volumes() -> Vec<Entry> {
                     let name = format!("/media/{}/{}", user, entry.file_name().to_string_lossy());
                     volumes.push(Entry {
                         id: EntryId::new(),
+                        native_name: None,
                         name,
                         kind: EntryKind::Directory,
                         size: None,
@@ -155,6 +161,7 @@ fn enumerate_volumes() -> Vec<Entry> {
             // current directory on that drive, not the root
             volumes.push(Entry {
                 id: EntryId::new(),
+                native_name: None,
                 name: drive_path.clone(),
                 kind: EntryKind::Directory,
                 size: None,

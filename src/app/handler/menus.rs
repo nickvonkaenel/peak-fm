@@ -5,7 +5,6 @@ use std::io;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::app::App;
-use crate::config::Config;
 use crate::core::{available_themes, set_theme, SortOption};
 use crate::fs;
 use crate::input::{ConfirmAction, Mode};
@@ -423,21 +422,7 @@ pub(super) fn handle_leader(app: &mut App, key: KeyEvent) -> io::Result<()> {
             app.mode = Mode::Normal;
         }
         // Commit all (p)
-        (KeyCode::Char('p'), _) => {
-            let status = app.git_status_lines(true);
-            if status.is_empty() {
-                app.set_status("No changes to commit");
-                app.mode = Mode::Normal;
-            } else {
-                let auto_push = Config::load().git_auto_push;
-                app.mode = Mode::GitCommit {
-                    message: String::new(),
-                    all: true,
-                    auto_push,
-                    status,
-                };
-            }
-        }
+        (KeyCode::Char('p'), _) => app.open_git_commit(true),
         _ => {}
     }
 

@@ -4,8 +4,6 @@ mod format;
 mod menus;
 mod modes;
 
-use crossterm::cursor::SetCursorStyle;
-use crossterm::execute;
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -14,8 +12,8 @@ use ratatui::{
     Frame,
 };
 use std::collections::HashSet;
-use std::io::stdout;
 use std::path::PathBuf;
+use unicode_width::UnicodeWidthStr;
 
 use devicons::FileIcon;
 
@@ -272,11 +270,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         render_audio_player(frame, preview_area, app, selected_path.as_deref());
     }
 
-    // Set cursor position and style based on mode
+    // Set cursor position based on mode.
     if matches!(app.mode, Mode::Insert) {
-        // Use bar cursor in insert mode
-        let _ = execute!(stdout(), SetCursorStyle::BlinkingBar);
-
         let pane = &app.current;
         let line_idx = pane.cursor;
         let edit_cursor = pane.buffer.edit_cursor;
@@ -288,7 +283,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         }
         // Check if current file is marked
         if let Some(line) = pane.buffer.lines.get(line_idx) {
-            let file_path = pane.buffer.path.join(&line.text);
+            let file_path = pane.buffer.path.join(line.filename());
             if app.marked_files.contains(&file_path) {
                 prefix_len += 2; // mark icon + space
             }
@@ -298,33 +293,39 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         // +1 for border, line position relative to scroll
         if line_idx >= pane.scroll_offset && line_idx < pane.scroll_offset + pane.height {
             let screen_line = (line_idx - pane.scroll_offset) as u16;
-            let x = columns[current_col].x + 1 + prefix_len + edit_cursor as u16;
+            let width = pane
+                .buffer
+                .lines
+                .get(line_idx)
+                .and_then(|line| line.text.get(..edit_cursor))
+                .map_or(0, UnicodeWidthStr::width);
+            let column = columns[current_col];
+            let x = column
+                .x
+                .saturating_add(1 + prefix_len)
+                .saturating_add(width.min(u16::MAX as usize) as u16)
+                .min(column.right().saturating_sub(1));
             let y = columns[current_col].y + 1 + screen_line;
             frame.set_cursor_position((x, y));
         }
     } else if matches!(app.mode, Mode::Search(_)) {
-        // Use bar cursor in search mode, positioned in status bar
-        let _ = execute!(stdout(), SetCursorStyle::BlinkingBar);
         // Status format: " SEARCH  /query" - cursor goes after query
         // " SEARCH " = 8 chars, then " " = 1 char, then status
         let prefix_len = format!(" {} ", app.mode.name()).len() + 1; // +1 for space after mode
                                                                      // Position cursor after prefix (/ or ?) and query, not after [No match] text
         let search_prefix_len = 1; // "/" or "?"
-        let x =
-            status_area.x + prefix_len as u16 + search_prefix_len + app.search_query.len() as u16;
+        let width = prefix_len + search_prefix_len + app.search_query.width();
+        let x = status_area.x + width.min(status_area.width.saturating_sub(1) as usize) as u16;
         let y = status_area.y;
         frame.set_cursor_position((x, y));
     } else if matches!(app.mode, Mode::Command) {
         // Bar cursor in the shell-command line, after the "!" prefix and input.
-        let _ = execute!(stdout(), SetCursorStyle::BlinkingBar);
         let prefix_len = format!(" {} ", app.mode.name()).len() + 1;
         let cmd_prefix_len = 1; // "!"
-        let x = status_area.x + prefix_len as u16 + cmd_prefix_len + app.command_input.len() as u16;
+        let width = prefix_len + cmd_prefix_len + app.command_input.width();
+        let x = status_area.x + width.min(status_area.width.saturating_sub(1) as usize) as u16;
         let y = status_area.y;
         frame.set_cursor_position((x, y));
-    } else {
-        // Use default cursor in normal mode
-        let _ = execute!(stdout(), SetCursorStyle::DefaultUserShape);
     }
 
     // Status bar
@@ -380,14 +381,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 
     // Git commit prompt
-    if let Mode::GitCommit {
-        ref message,
-        all,
-        auto_push,
-        ref status,
-    } = app.mode
-    {
-        render_git_commit(frame, area, message, all, auto_push, status);
+    if let Mode::GitCommit(ref draft) = app.mode {
+        render_git_commit(frame, area, draft);
     }
 
     // Sync confirmation popup
@@ -476,7 +471,7 @@ fn render_pane(
                         .any(|s| s.id == line.id && s.text != line.text));
 
             // Check if this file is marked
-            let file_path = pane.buffer.path.join(&line.text);
+            let file_path = pane.buffer.path.join(line.filename());
             let is_marked = marked_files
                 .map(|m| m.contains(&file_path))
                 .unwrap_or(false);
@@ -616,11 +611,7 @@ fn render_pane(
 
             // Handle search highlighting
             if let Some(query) = search_query {
-                let query_lower = query.to_lowercase();
-                let display_lower = display.to_lowercase();
-
-                if let Some(match_start) = display_lower.find(&query_lower) {
-                    let match_end = match_start + query.len();
+                if let Some((match_start, match_end)) = folded_match_range(&display, query) {
                     // Use reverse style for highlight to ensure visibility
                     let highlight_style = if is_cursor {
                         Style::default().bg(Color::Yellow).fg(Color::Black)
@@ -682,6 +673,33 @@ fn render_pane(
 
     let list = List::new(items);
     frame.render_widget(list, inner);
+}
+
+fn folded_match_range(text: &str, query: &str) -> Option<(usize, usize)> {
+    let query = query.to_lowercase();
+    if query.is_empty() {
+        return None;
+    }
+    let start = text.to_lowercase().find(&query)?;
+    let end = start + query.len();
+    if text.is_ascii() {
+        return Some((start, end));
+    }
+
+    // Lowercasing may change UTF-8 widths or expand a character into multiple
+    // code points. Map the match back to complete characters in the filename.
+    let mut original_start = None;
+    let mut folded_end = 0;
+    for (offset, character) in text.char_indices() {
+        folded_end += character.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if folded_end > start {
+            original_start.get_or_insert(offset);
+        }
+        if folded_end >= end {
+            return original_start.map(|start| (start, offset + character.len_utf8()));
+        }
+    }
+    None
 }
 
 /// Highlight pattern matches within a Line's spans using regex
@@ -1393,7 +1411,7 @@ pub(super) fn render_status(frame: &mut Frame, area: Rect, app: &App) {
         Mode::PreviewOptions => Style::default().fg(Color::Magenta),
         Mode::Git => Style::default().fg(Color::Green),
         Mode::GitStatus { .. } => Style::default().fg(Color::Green),
-        Mode::GitCommit { .. } => Style::default().fg(Color::Green),
+        Mode::GitCommit(_) => Style::default().fg(Color::Green),
         Mode::Audio => Style::default().fg(Color::Magenta),
         Mode::Command => Style::default().fg(Color::Yellow),
     };
@@ -1507,7 +1525,16 @@ pub(super) fn render_status(frame: &mut Frame, area: Rect, app: &App) {
 
 #[cfg(test)]
 mod tests {
-    use super::theme_window_start;
+    use super::{folded_match_range, theme_window_start};
+
+    #[test]
+    fn highlights_unicode_case_expansions_in_original_filenames() {
+        let name = "AİK.txt";
+        for (query, expected) in [("i", "İ"), ("k", "K"), ("txt", "txt")] {
+            let (start, end) = folded_match_range(name, query).unwrap();
+            assert_eq!(&name[start..end], expected);
+        }
+    }
 
     #[test]
     fn theme_window_keeps_selection_visible() {

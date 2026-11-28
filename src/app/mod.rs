@@ -1,6 +1,7 @@
 pub mod audio;
 mod clipboard;
 mod find;
+mod git;
 mod grep;
 pub mod handler;
 mod media;
@@ -23,7 +24,7 @@ use std::sync::mpsc::Receiver;
 
 use crate::config::Config;
 use crate::core::audio::AudioPlayer;
-use crate::core::image::{load_image_async, ImageLoadResult};
+use crate::core::image::{ImageLoadResult, ImageLoader};
 use crate::core::{
     available_themes, compute_diff, current_theme, load_preview, set_theme, theme_load_warnings,
     BufferLine, DisplayInfo, FsOperation, GlobalOperationStore, GrepMatch, GrepModeState, Pane,
@@ -114,8 +115,9 @@ pub struct App {
     pub normal_mode_autoplay: bool, // Auto-play audio in normal mode (not persistent, defaults to false)
     pub dir_cursors: HashMap<PathBuf, usize>, // Remember cursor positions per directory
     pub dir_sort_cache: HashMap<PathBuf, SortOption>, // Remember sort options per directory
+    image_loader: ImageLoader,
     pub pending_image: Option<(PathBuf, Receiver<ImageLoadResult>)>, // Async image loading
-    pub pending_git: Option<Receiver<String>>, // Async git operation result
+    pub pending_git: Option<Receiver<String>>,                       // Async git operation result
     pub marked_files: HashSet<PathBuf>, // Files marked for batch operations
     pub global_operations: GlobalOperationStore, // Global pending filesystem operations
     pub undo_history: Vec<(Vec<BufferLine>, usize)>, // (lines, cursor) for undo
@@ -313,6 +315,7 @@ impl App {
             normal_mode_autoplay: false,
             dir_cursors: HashMap::new(),
             dir_sort_cache,
+            image_loader: ImageLoader::default(),
             pending_image: None,
             pending_git: None,
             marked_files: HashSet::new(),
@@ -349,9 +352,9 @@ impl App {
     }
 
     /// Select a file by name in the current directory
-    pub fn select_by_name(&mut self, name: &str) {
+    pub fn select_by_name(&mut self, name: impl AsRef<std::ffi::OsStr>) {
         for (i, line) in self.current.buffer.lines.iter().enumerate() {
-            if line.text == name {
+            if line.filename() == name.as_ref() {
                 self.current.set_cursor(i);
                 break;
             }
@@ -417,6 +420,7 @@ impl App {
         // Stop any playing audio when selection changes
         self.stop_audio_silent();
 
+        self.image_loader.cancel_pending();
         let show_hidden = self.show_hidden;
         let width = self.preview_width;
         let height = self.preview_height;
@@ -426,36 +430,12 @@ impl App {
             if self.normal_mode_autoplay && crate::core::is_audio_file(&path) {
                 self.play_audio_file(&path);
             }
-            // Check if it's an image - load asynchronously with short wait
             if crate::core::preview::is_image_file(&path) {
-                let rx = load_image_async(path.clone(), width as u16, height as u16);
-                // Wait a short time for quick loads to avoid flicker
-                match rx.recv_timeout(std::time::Duration::from_millis(16)) {
-                    Ok(result) if result.path == path => {
-                        // Loaded quickly, use immediately
-                        self.pending_image = None;
-                        if let Some(img) = result.image {
-                            self.preview = Preview::Image(img);
-                        } else {
-                            self.preview = Preview::None;
-                        }
-                    }
-                    Ok(_) => {
-                        // Path mismatch (shouldn't happen), ignore
-                        self.pending_image = None;
-                        self.preview = Preview::None;
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        // Still loading, continue in background
-                        self.pending_image = Some((path, rx));
-                        self.preview = Preview::None;
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        // Error loading
-                        self.pending_image = None;
-                        self.preview = Preview::None;
-                    }
-                }
+                let rx = self
+                    .image_loader
+                    .request(path.clone(), width as u16, height as u16);
+                self.pending_image = Some((path.clone(), rx));
+                self.preview = Preview::None;
             } else {
                 self.pending_image = None;
                 let sort = if path.is_dir() {
@@ -629,6 +609,7 @@ impl App {
                 Some(old_current)
             };
             self.cwd = path.clone();
+            self.clear_undo_history();
 
             // Restore operations for this directory if any exist
             self.restore_operations_to_buffer();
@@ -705,55 +686,7 @@ impl App {
         }
 
         if Self::is_text_file(path) {
-            // Restore terminal before opening editor
-            ratatui::restore();
-            // Clear screen for clean handoff to external program (fixes Windows artifacts)
-            let _ = execute!(io::stdout(), Clear(ClearType::All));
-
-            // Helper to strip Windows extended-length path prefix
-            #[cfg(target_os = "windows")]
-            fn strip_windows_prefix(path: &str) -> String {
-                path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
-            }
-            #[cfg(not(target_os = "windows"))]
-            fn strip_windows_prefix(path: &str) -> String {
-                path.to_string()
-            }
-
-            // Make path relative to work_dir if possible (helps LSP find project root)
-            let path_str = if let Ok(relative) = path.strip_prefix(&self.work_dir) {
-                relative.to_string_lossy().to_string()
-            } else {
-                strip_windows_prefix(&path.to_string_lossy())
-            };
-
-            // Open in the configured editor with work_dir as working
-            // directory (set by zoxide or Ctrl+T). For vim-family editors,
-            // use --cmd to set the directory before the file loads
-            // (important for LSP).
-            let work_dir_str = strip_windows_prefix(&self.work_dir.to_string_lossy());
-            let mut cmd = Self::command_from(&self.editor_cmd);
-            if self.editor_is_vim() {
-                cmd.arg("--cmd").arg(format!("cd {}", work_dir_str));
-            }
-            let status = cmd.arg(&path_str).current_dir(&self.work_dir).status();
-
-            // In pick mode, quit after editor closes
-            if self.pick_mode {
-                self.should_quit = true;
-                return Ok(true);
-            }
-
-            // Signal that terminal needs to be reinitialized
-            self.needs_reinit = true;
-
-            match status {
-                Ok(_) => Ok(true),
-                Err(e) => {
-                    self.set_status(format!("Error opening {}: {}", filename, e));
-                    Ok(true) // Still need reinit
-                }
-            }
+            self.open_editor_selection(path, None)
         } else {
             // Open with system default application
             #[cfg(target_os = "macos")]
@@ -909,8 +842,11 @@ impl App {
         let mut entries = fs::read_dir_filtered(&self.cwd, self.show_hidden)?;
         let sort = self.get_sort_for_dir(&self.cwd);
         sort.sort_entries(&mut entries);
-        let cursor = self.current.cursor.min(entries.len().saturating_sub(1));
+        self.capture_current_operations();
+        self.clear_undo_history();
+        let cursor = self.current.cursor;
         self.current = Pane::new(self.cwd.clone(), entries);
+        self.restore_operations_to_buffer();
         self.current.set_cursor(cursor);
         self.refresh_preview();
         Ok(())
@@ -984,16 +920,23 @@ impl App {
             return;
         }
         let fallback = self.prev_dir.clone();
-        let entries: Vec<PathBuf> = self.marked_files.iter().cloned().collect();
+        let entries: Vec<PathBuf> = self
+            .marked_files
+            .iter()
+            .filter(|entry| entry.parent() == Some(self.cwd.as_path()))
+            .cloned()
+            .collect();
         let mut restored = 0;
         let mut failed = 0;
         for entry in entries {
             match fs::restore_from_trash(&entry, &fallback) {
-                Ok(_) => restored += 1,
+                Ok(_) => {
+                    self.marked_files.remove(&entry);
+                    restored += 1;
+                }
                 Err(_) => failed += 1,
             }
         }
-        self.clear_marks();
         let _ = self.refresh_current_dir();
         if failed > 0 {
             self.set_status(format!("Restored {} file(s), {} failed", restored, failed));
@@ -1047,6 +990,7 @@ impl App {
 
             let mut pane = Pane::new_volumes(volumes);
             pane.set_cursor(cursor_pos);
+            self.clear_undo_history();
             self.current = pane;
             self.parent = None;
             self.refresh_preview();
@@ -1074,10 +1018,12 @@ impl App {
             .get(&parent_path)
             .copied()
             .unwrap_or_else(|| {
-                let old_cwd_name = self.cwd.file_name().and_then(|n| n.to_str());
+                let old_cwd_name = self.cwd.file_name();
                 entries
                     .iter()
-                    .position(|e| Some(e.name.as_str()) == old_cwd_name)
+                    .position(|e| {
+                        Some(e.native_name.as_deref().unwrap_or(e.name.as_ref())) == old_cwd_name
+                    })
                     .unwrap_or(0)
             });
 
@@ -1115,7 +1061,9 @@ impl App {
 
     /// Capture current directory operations before navigating away
     pub fn capture_current_operations(&mut self) {
-        if self.is_dirty() {
+        if !self.current.buffer.is_volumes
+            && (self.global_operations.count_for_dir(&self.cwd) > 0 || self.is_dirty())
+        {
             self.global_operations
                 .capture_from_buffer(&self.cwd, &self.current.buffer);
         }
@@ -1127,6 +1075,26 @@ impl App {
             self.global_operations
                 .restore_to_buffer(&self.cwd, &mut self.current.buffer);
         }
+    }
+
+    /// Disk writes invalidate the old snapshot even if re-reading the directory fails.
+    /// Restore the outstanding operations onto an empty snapshot in that case.
+    fn rebuild_after_sync(&mut self) -> io::Result<()> {
+        let selection = self.current.selected_path();
+        let listing = fs::read_dir_filtered(&self.cwd, self.show_hidden);
+        let (mut entries, error) = match listing {
+            Ok(entries) => (entries, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        self.get_sort_for_dir(&self.cwd).sort_entries(&mut entries);
+        self.current = Pane::new(self.cwd.clone(), entries);
+        self.restore_operations_to_buffer();
+        if let Some(name) = selection.as_ref().and_then(|path| path.file_name()) {
+            self.select_by_name(name);
+        }
+        self.clear_undo_history();
+        self.refresh_preview();
+        error.map_or(Ok(()), Err)
     }
 
     pub fn sync(&mut self) -> io::Result<()> {
@@ -1148,33 +1116,33 @@ impl App {
         }
 
         // 4. Apply operations to filesystem
-        if let Err(e) = fs::apply_operations(&ops) {
-            self.set_status(format!("Sync error: {}", e));
-            return Err(e);
+        if let Err(error) = self.global_operations.check_sources() {
+            self.set_status(format!("Sync error: {error}"));
+            return Err(error);
+        }
+        for (index, op) in ops.iter().enumerate() {
+            if let Err(error) = fs::apply_operations(std::slice::from_ref(op)) {
+                if index > 0 {
+                    self.global_operations.finish_prefix(&ops[..index]);
+                    if let Err(refresh_error) = self.rebuild_after_sync() {
+                        self.set_status(format!("Synced {index} operation(s). Sync error: {error}. Refresh error: {refresh_error}"));
+                        return Err(error);
+                    }
+                }
+                self.set_status(format!("Synced {index} operation(s). Sync error: {error}"));
+                return Err(error);
+            }
         }
 
         // 4. Clear global operations and undo/redo history after successful sync
         // (undo history holds pre-sync buffer states that no longer match disk reality)
         self.global_operations.clear();
-        self.clear_undo_history();
-
-        // 5. Refresh current directory while preserving selection
-        let selected_path = self.current.selected_path();
-        let mut entries = fs::read_dir_filtered(&self.cwd, self.show_hidden)?;
-        let sort = self.get_sort_for_dir(&self.cwd);
-        sort.sort_entries(&mut entries);
-        self.current = Pane::new(self.cwd.clone(), entries);
-
-        // Try to restore selection to the same file/directory
-        if let Some(path) = selected_path {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                for (i, line) in self.current.buffer.lines.iter().enumerate() {
-                    if line.text == name {
-                        self.current.cursor = i;
-                        break;
-                    }
-                }
-            }
+        if let Err(error) = self.rebuild_after_sync() {
+            self.set_status(format!(
+                "Synced {} operation(s). Refresh error: {error}",
+                ops.len()
+            ));
+            return Err(error);
         }
 
         // 6. Refresh parent pane
@@ -1192,8 +1160,6 @@ impl App {
             })
         };
 
-        // 7. Force refresh preview to ensure directory contents are updated
-        self.refresh_preview();
         self.set_status(format!("Synced {} operation(s)", ops.len()));
 
         Ok(())
@@ -1204,7 +1170,7 @@ impl App {
         // Yank before deleting
         if let Some(line) = self.current.selected_line() {
             if line.id.is_some() {
-                let path = self.current.buffer.path.join(&line.text);
+                let path = self.current.buffer.path.join(line.filename());
                 self.yank = vec![(path.clone(), line.is_dir)];
                 self.yank_is_cut = true; // Mark as cut operation
                 self.marked_files.remove(&path);
@@ -1472,7 +1438,7 @@ impl App {
     pub fn yank_selected(&mut self) {
         if let Some(line) = self.current.selected_line() {
             if line.id.is_some() {
-                let path = self.current.buffer.path.join(&line.text);
+                let path = self.current.buffer.path.join(line.filename());
                 self.yank = vec![(path, line.is_dir)];
                 self.yank_is_cut = false; // Mark as copy operation
                 self.set_status(format!("Yanked: {}", line.text));
@@ -1511,7 +1477,7 @@ impl App {
         let mut copied = 0;
 
         for (src_path, is_dir) in &self.yank {
-            if let Some(name) = src_path.file_name().and_then(|n| n.to_str()) {
+            if let Some(name) = src_path.file_name() {
                 // Check if this file was deleted from the current directory
                 // by looking for it in the snapshot but not in current lines
                 let is_from_current_dir =
@@ -1523,7 +1489,7 @@ impl App {
                         .buffer
                         .snapshot
                         .iter()
-                        .find(|snap_line| snap_line.text == name && snap_line.id.is_some())
+                        .find(|snap_line| snap_line.filename() == name && snap_line.id.is_some())
                         .and_then(|snap_line| {
                             // Check if this ID is not already in current lines (i.e., it was deleted)
                             let id = snap_line.id?;
@@ -1545,12 +1511,13 @@ impl App {
                     restored += 1;
                 } else {
                     // Create a copy or move operation
-                    let name = name.to_string();
-                    let new_line = if self.yank_is_cut {
-                        BufferLine::new_move(name, *is_dir, src_path.clone())
+                    let display = name.to_string_lossy().into_owned();
+                    let mut new_line = if self.yank_is_cut {
+                        BufferLine::new_move(display, *is_dir, src_path.clone())
                     } else {
-                        BufferLine::new_copy(name, *is_dir, src_path.clone())
+                        BufferLine::new_copy(display, *is_dir, src_path.clone())
                     };
+                    new_line.set_filename(name);
                     self.current.buffer.insert_line(idx, new_line);
                     copied += 1;
                 }
@@ -1558,9 +1525,16 @@ impl App {
             }
         }
 
+        // Preserve external copy/move source identities at staging time.
+        self.capture_current_operations();
+
         // Move cursor to first pasted item, clamped to buffer bounds
         let new_cursor = self.current.cursor + 1;
         self.current.cursor = new_cursor.min(self.current.buffer.lines.len().saturating_sub(1));
+
+        // Record source identities when a paste becomes a staged operation.
+        // Cross-directory sources have no entry in this pane's snapshot.
+        self.capture_current_operations();
 
         // Set appropriate status message
         let operation = if self.yank_is_cut { "move" } else { "copy" };
@@ -1652,21 +1626,18 @@ impl App {
         sort.sort_entries(&mut entries);
 
         // Try to preserve cursor position on same file
-        let current_name = self.current.selected_line().map(|l| l.text.clone());
+        let current_name = self
+            .current
+            .selected_line()
+            .map(|l| l.filename().to_owned());
 
+        self.capture_current_operations();
+        self.clear_undo_history();
         self.current = Pane::new(self.cwd.clone(), entries);
+        self.restore_operations_to_buffer();
 
-        // Restore cursor position if possible
         if let Some(name) = current_name {
-            if let Some(pos) = self
-                .current
-                .buffer
-                .lines
-                .iter()
-                .position(|l| l.text == name)
-            {
-                self.current.set_cursor(pos);
-            }
+            self.select_by_name(name);
         }
 
         // Refresh parent - show volumes if at root
@@ -1702,15 +1673,25 @@ impl App {
     }
 
     pub fn open_path_in_editor(&mut self, path: &PathBuf) -> io::Result<bool> {
-        let path_str = path.to_string_lossy().to_string();
-        // Remove Windows extended-length path prefix for editor compatibility
-        #[cfg(target_os = "windows")]
-        let path_str = path_str
-            .strip_prefix(r"\\?\")
-            .map(str::to_string)
-            .unwrap_or(path_str);
         let mut cmd = Self::command_from(&self.editor_cmd);
-        cmd.arg(&path_str).current_dir(&self.cwd);
+        cmd.arg(path).current_dir(&self.cwd);
+        self.spawn_tui_command(cmd)
+    }
+
+    fn open_editor_selection(&mut self, path: &Path, line: Option<usize>) -> io::Result<bool> {
+        // Launch in the work directory before loading the file, including for
+        // Vim-family editors. Keep the path in its platform-native encoding.
+        let argument = match path.strip_prefix(&self.work_dir) {
+            Ok(relative) => Path::new(".").join(relative),
+            Err(_) => path.to_path_buf(),
+        };
+        let mut cmd = Self::command_from(&self.editor_cmd);
+        if self.editor_is_vim() {
+            if let Some(line) = line {
+                cmd.arg(format!("+{line}"));
+            }
+        }
+        cmd.arg(argument).current_dir(&self.work_dir);
         self.spawn_tui_command(cmd)
     }
 
@@ -2123,7 +2104,7 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, line)| {
-                let path = self.current.buffer.path.join(&line.text);
+                let path = self.current.buffer.path.join(line.filename());
                 self.marked_files.contains(&path)
             })
             .map(|(idx, _)| idx)
@@ -2144,96 +2125,6 @@ impl App {
         self.clear_marks();
         self.set_status(format!("Deleted {} file(s)", count));
         self.refresh_preview();
-    }
-
-    // Git methods
-
-    /// Run git pull in the current directory
-    pub fn git_pull(&mut self) -> io::Result<()> {
-        let output = Command::new("git")
-            .args(["pull"])
-            .current_dir(&self.cwd)
-            .output()?;
-
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if stdout.contains("Already up to date") {
-                self.set_status("Already up to date");
-            } else {
-                self.set_status("Pull successful");
-                // Refresh directory in case files changed
-                let _ = self.refresh_current_dir();
-            }
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            self.set_status(format!(
-                "Pull failed: {}",
-                stderr.lines().next().unwrap_or("unknown error")
-            ));
-        }
-
-        Ok(())
-    }
-
-    /// Run git push in the current directory
-    pub fn git_push(&mut self) {
-        use std::sync::mpsc;
-        use std::thread;
-
-        let cwd = self.cwd.clone();
-        let (tx, rx) = mpsc::channel();
-
-        self.set_status("Pushing...");
-        self.pending_git = Some(rx);
-
-        thread::spawn(move || {
-            let output = Command::new("git")
-                .args(["push"])
-                .current_dir(&cwd)
-                .output();
-
-            let msg = match output {
-                Ok(out) if out.status.success() => "Push successful".to_string(),
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    format!(
-                        "Push failed: {}",
-                        stderr.lines().next().unwrap_or("unknown error")
-                    )
-                }
-                Err(e) => format!("Push failed: {}", e),
-            };
-            let _ = tx.send(msg);
-        });
-    }
-
-    /// Get git status for display in commit dialog
-    /// Returns a list of status lines (e.g., "M  src/main.rs", "A  new_file.txt")
-    pub fn git_status_lines(&self, all: bool) -> Vec<String> {
-        // For staged commits (-m), show only staged changes
-        // For all commits (-am), show all changes to tracked files
-        let args = if all {
-            vec!["status", "--porcelain"]
-        } else {
-            vec!["diff", "--cached", "--name-status"]
-        };
-
-        let output = Command::new("git")
-            .args(&args)
-            .current_dir(&self.work_dir)
-            .output();
-
-        match output {
-            Ok(out) if out.status.success() => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                stdout
-                    .lines()
-                    .filter(|l| !l.is_empty())
-                    .map(|l| l.to_string())
-                    .collect()
-            }
-            _ => Vec::new(),
-        }
     }
 
     // Audio mode methods
@@ -2284,88 +2175,5 @@ impl App {
             state.clear_expired_status();
             state.check_and_skip_silence();
         }
-    }
-
-    /// Run git commit with the given message (in background)
-    /// If `all` is true, adds all files (including new) and commits
-    /// If `all` is false, uses -m (commit only staged changes)
-    /// If `auto_push` is true, pushes after successful commit
-    pub fn git_commit(&mut self, message: &str, all: bool, auto_push: bool) {
-        use std::sync::mpsc;
-        use std::thread;
-
-        let cwd = self.cwd.clone();
-        let message = message.to_string();
-        let (tx, rx) = mpsc::channel();
-
-        let status_msg = if auto_push {
-            "Committing and pushing..."
-        } else {
-            "Committing..."
-        };
-        self.set_status(status_msg);
-        self.pending_git = Some(rx);
-
-        thread::spawn(move || {
-            // Add all files if requested
-            if all {
-                let _ = Command::new("git")
-                    .args(["add", "-A"])
-                    .current_dir(&cwd)
-                    .output();
-            }
-
-            // Run commit
-            let output = Command::new("git")
-                .args(["commit", "-m", &message])
-                .current_dir(&cwd)
-                .output();
-
-            let commit_result = match output {
-                Ok(out) if out.status.success() => Ok(()),
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    let error_msg = if stderr.is_empty() {
-                        stdout.lines().next().unwrap_or("unknown error")
-                    } else {
-                        stderr.lines().next().unwrap_or("unknown error")
-                    };
-                    Err(format!("Commit: {}", error_msg))
-                }
-                Err(e) => Err(format!("Commit failed: {}", e)),
-            };
-
-            // If commit succeeded and auto_push is enabled, push
-            let msg = match commit_result {
-                Ok(()) => {
-                    if auto_push {
-                        let push_output = Command::new("git")
-                            .args(["push"])
-                            .current_dir(&cwd)
-                            .output();
-
-                        match push_output {
-                            Ok(out) if out.status.success() => {
-                                "Commit and push successful".to_string()
-                            }
-                            Ok(out) => {
-                                let stderr = String::from_utf8_lossy(&out.stderr);
-                                format!(
-                                    "Committed, but push failed: {}",
-                                    stderr.lines().next().unwrap_or("unknown error")
-                                )
-                            }
-                            Err(e) => format!("Committed, but push failed: {}", e),
-                        }
-                    } else {
-                        "Commit successful".to_string()
-                    }
-                }
-                Err(e) => e,
-            };
-
-            let _ = tx.send(msg);
-        });
     }
 }

@@ -1,7 +1,8 @@
-use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::paths::IGNORE_FILE_NAME;
@@ -15,8 +16,32 @@ pub struct GrepMatch {
     pub line_num: usize,
     /// Column number (1-indexed)
     pub col_num: usize,
+    pub byte_offset: u64,
     /// The matching line content
     pub line: String,
+}
+
+pub(crate) const RESULT_LIMIT: usize = 5000;
+
+#[derive(Default)]
+struct Process {
+    child: Option<Child>,
+    cancelled: bool,
+}
+
+struct SearchJob {
+    receiver: Receiver<Result<GrepMatch, String>>,
+    process: Arc<Mutex<Process>>,
+}
+
+impl Drop for SearchJob {
+    fn drop(&mut self) {
+        let mut process = self.process.lock().unwrap();
+        process.cancelled = true;
+        if let Some(child) = &mut process.child {
+            let _ = child.kill();
+        }
+    }
 }
 
 /// State for grep search mode
@@ -34,7 +59,8 @@ pub struct GrepModeState {
     /// Root directory being searched
     pub search_root: PathBuf,
     /// Receiver for background grep results
-    grep_receiver: Option<Receiver<GrepMatch>>,
+    grep_receiver: Option<SearchJob>,
+    pub error: Option<String>,
     /// Whether grep is still running
     pub searching: bool,
     /// Whether to show hidden files
@@ -54,6 +80,7 @@ impl GrepModeState {
             results_height: 10,
             search_root,
             grep_receiver: None,
+            error: None,
             searching: false,
             show_hidden,
             pending_clear: false,
@@ -77,6 +104,7 @@ impl GrepModeState {
             results_height: 10,
             search_root,
             grep_receiver: None,
+            error: None,
             searching: false,
             show_hidden,
             pending_clear: false,
@@ -85,6 +113,7 @@ impl GrepModeState {
 
     /// Start a new grep search with the current query
     pub fn execute_search(&mut self) {
+        self.error = None;
         if self.query.is_empty() {
             self.matches.clear();
             self.searching = false;
@@ -96,8 +125,12 @@ impl GrepModeState {
         // Don't clear matches immediately - wait for first result to reduce flicker
         self.pending_clear = true;
 
-        let (tx, rx) = mpsc::channel();
-        self.grep_receiver = Some(rx);
+        let (tx, rx) = mpsc::sync_channel(256);
+        let process = Arc::new(Mutex::new(Process::default()));
+        self.grep_receiver = Some(SearchJob {
+            receiver: rx,
+            process: process.clone(),
+        });
         self.searching = true;
 
         let query = self.query.clone();
@@ -105,7 +138,9 @@ impl GrepModeState {
         let show_hidden = self.show_hidden;
 
         thread::spawn(move || {
-            run_ripgrep(&query, &root, show_hidden, tx);
+            if let Err(error) = run_ripgrep(&query, &root, show_hidden, &tx, process) {
+                let _ = tx.send(Err(error.to_string()));
+            }
         });
     }
 
@@ -133,8 +168,9 @@ impl GrepModeState {
                 break;
             }
 
-            match receiver.try_recv() {
-                Ok(result) => {
+            match receiver.receiver.try_recv() {
+                Ok(Err(error)) => self.error = Some(error),
+                Ok(Ok(result)) => {
                     // Clear old results on first new result to reduce flicker
                     if self.pending_clear {
                         self.matches.clear();
@@ -190,6 +226,7 @@ impl GrepModeState {
     /// Clear the query and results
     pub fn clear(&mut self) {
         self.query.clear();
+        self.error = None;
         self.matches.clear();
         self.selected = 0;
         self.scroll_offset = 0;
@@ -203,12 +240,7 @@ impl GrepModeState {
         if !self.query.is_empty() {
             self.execute_search();
         } else {
-            // Clear results if query is empty
-            self.matches.clear();
-            self.selected = 0;
-            self.scroll_offset = 0;
-            self.searching = false;
-            self.grep_receiver = None;
+            self.clear();
         }
     }
 
@@ -270,145 +302,126 @@ impl GrepModeState {
 }
 
 /// Run ripgrep and send results to channel
-fn run_ripgrep(pattern: &str, root: &PathBuf, show_hidden: bool, tx: mpsc::Sender<GrepMatch>) {
+fn run_ripgrep(
+    pattern: &str,
+    root: &Path,
+    show_hidden: bool,
+    tx: &mpsc::SyncSender<Result<GrepMatch, String>>,
+    process: Arc<Mutex<Process>>,
+) -> io::Result<()> {
     let mut cmd = Command::new("rg");
-    cmd.arg("--line-number")
-        .arg("--column") // Include column number
-        .arg("--with-filename")
-        .arg("--no-heading")
-        .arg("--color=never")
-        .arg("--smart-case") // Case insensitive unless pattern has uppercase
-        .arg("--max-count=100") // Limit matches per file
-        .arg("--max-columns=500") // Limit line length
-        .arg("-m")
-        .arg("5000") // Total match limit
-        .arg("-e")
-        .arg(pattern);
-
+    cmd.current_dir(root).args([
+        "--no-config",
+        "--null",
+        "--line-number",
+        "--column",
+        "--byte-offset",
+        "--with-filename",
+        "--no-heading",
+        "--color=never",
+        "--smart-case",
+        "--max-count=100",
+        "--max-columns=500",
+        "-e",
+        pattern,
+    ]);
     if show_hidden {
         cmd.arg("--hidden");
     }
-
-    // Use Peak File Manager and generic ignore files when present.
     for name in [IGNORE_FILE_NAME, ".ignore"] {
-        let ignore_path = root.join(name);
-        if ignore_path.exists() {
-            // Remove Windows extended-length path prefix for ripgrep compatibility
-            let ignore_str = ignore_path.to_string_lossy().to_string();
-            #[cfg(target_os = "windows")]
-            let ignore_str = ignore_str
-                .strip_prefix(r"\\?\")
-                .map(str::to_string)
-                .unwrap_or(ignore_str);
-            cmd.arg("--ignore-file").arg(&ignore_str);
+        if root.join(name).is_file() {
+            cmd.arg("--ignore-file").arg(name);
         }
     }
+    cmd.arg("--")
+        .arg(".")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    {
+        let mut state = process.lock().unwrap();
+        if state.cancelled {
+            drop(state);
+            let _ = child.kill();
+            child.wait()?;
+            return Ok(());
+        }
+        state.child = Some(child);
+    }
 
-    // Remove Windows extended-length path prefix for ripgrep compatibility
-    let root_str = root.to_string_lossy().to_string();
-    #[cfg(target_os = "windows")]
-    let root_str = root_str
-        .strip_prefix(r"\\?\")
-        .map(str::to_string)
-        .unwrap_or(root_str);
-
-    cmd.arg(&root_str);
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::null());
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-
-    let stdout = match child.stdout.take() {
-        Some(s) => s,
-        None => return,
-    };
-
-    let reader = BufReader::new(stdout);
-
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => continue,
-        };
-
-        // Parse ripgrep output: path:line_num:content
-        if let Some(result) = parse_rg_line(&line, root) {
-            if tx.send(result).is_err() {
-                break; // Receiver dropped
+    let diagnostics = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut stderr = BufReader::new(stderr);
+        let _ = stderr.by_ref().take(4096).read_to_end(&mut bytes);
+        let _ = io::copy(&mut stderr, &mut io::sink());
+        String::from_utf8_lossy(&bytes).trim().to_owned()
+    });
+    let mut reader = BufReader::new(stdout);
+    let mut count = 0;
+    let result: io::Result<()> = (|| {
+        let mut path = Vec::new();
+        let mut record = Vec::new();
+        while count < RESULT_LIMIT {
+            path.clear();
+            record.clear();
+            if reader.read_until(0, &mut path)? == 0 {
+                break;
+            }
+            if path.pop() != Some(0) {
+                break;
+            }
+            if reader.read_until(b'\n', &mut record)? == 0 {
+                break;
+            }
+            if let Some(result) = parse_match(&path, &record) {
+                if tx.send(Ok(result)).is_err() {
+                    break;
+                }
+                count += 1;
             }
         }
+        Ok(())
+    })();
+    drop(reader);
+    let mut child = process.lock().unwrap().child.take().unwrap();
+    if result.is_err() || count == RESULT_LIMIT || process.lock().unwrap().cancelled {
+        let _ = child.kill();
     }
+    let status = child.wait()?;
+    let message = diagnostics.join().unwrap_or_default();
+    result?;
+    if count < RESULT_LIMIT && !matches!(status.code(), Some(0 | 1)) {
+        return Err(io::Error::other(if message.is_empty() {
+            status.to_string()
+        } else {
+            message
+        }));
+    }
+    Ok(())
 }
 
-/// Parse a ripgrep output line
-fn parse_rg_line(line: &str, root: &PathBuf) -> Option<GrepMatch> {
-    // Format with --column: path:line_num:col_num:content
-    // On Windows, paths like "C:\path\file.rs:10:5:content" have a colon in the drive letter
-
-    #[cfg(target_os = "windows")]
-    let (path_str, rest) = {
-        // Check if line starts with drive letter (e.g., "C:")
-        if line.len() > 2
-            && line.chars().nth(1) == Some(':')
-            && line
-                .chars()
-                .next()
-                .map(|c| c.is_ascii_alphabetic())
-                .unwrap_or(false)
-        {
-            // Find the next colon after the drive letter
-            let pos = line[2..].find(':')?;
-            let path_end = pos + 2;
-            (&line[..path_end], &line[path_end + 1..])
-        } else {
-            // No drive letter, split normally
-            let pos = line.find(':')?;
-            (&line[..pos], &line[pos + 1..])
-        }
+fn parse_match(path: &[u8], record: &[u8]) -> Option<GrepMatch> {
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(std::ffi::OsStr::from_bytes(path))
     };
-
-    #[cfg(not(target_os = "windows"))]
-    let (path_str, rest) = {
-        let pos = line.find(':')?;
-        (&line[..pos], &line[pos + 1..])
-    };
-
-    // Now parse rest as line_num:col_num:content
-    let mut parts = rest.splitn(3, ':');
-    let line_num_str = parts.next()?;
-    let col_num_str = parts.next()?;
-    let content = parts.next().unwrap_or("");
-
-    let path = PathBuf::from(path_str);
-    let line_num: usize = line_num_str.parse().ok()?;
-    let col_num: usize = col_num_str.parse().ok()?;
-
-    // Create a clean root path without Windows extended-length prefix for comparison
-    #[cfg(target_os = "windows")]
-    let clean_root = {
-        let root_str = root.to_string_lossy();
-        match root_str.strip_prefix(r"\\?\") {
-            Some(stripped) => PathBuf::from(stripped),
-            None => root.clone(),
-        }
-    };
-    #[cfg(not(target_os = "windows"))]
-    let clean_root = root.clone();
-
-    // Make path relative to root for display
-    let display_path = path
-        .strip_prefix(&clean_root)
-        .unwrap_or(&path)
-        .to_path_buf();
-
+    #[cfg(not(unix))]
+    let path = Path::new(std::str::from_utf8(path).ok()?);
+    let mut parts = record.splitn(4, |b| *b == b':');
+    let line_num = std::str::from_utf8(parts.next()?).ok()?.parse().ok()?;
+    let col_num = std::str::from_utf8(parts.next()?).ok()?.parse().ok()?;
+    let byte_offset = std::str::from_utf8(parts.next()?).ok()?.parse().ok()?;
+    let content = parts.next()?;
+    let content = content.strip_suffix(b"\n").unwrap_or(content);
     Some(GrepMatch {
-        path: display_path,
+        path: path.strip_prefix(".").unwrap_or(path).to_owned(),
         line_num,
         col_num,
-        line: content.to_string(),
+        byte_offset,
+        line: String::from_utf8_lossy(content.strip_suffix(b"\r").unwrap_or(content)).into_owned(),
     })
 }
 
@@ -416,54 +429,43 @@ fn parse_rg_line(line: &str, root: &PathBuf) -> Option<GrepMatch> {
 mod tests {
     use super::*;
 
-    fn root() -> PathBuf {
-        PathBuf::from("relative-root-that-matches-nothing")
+    #[test]
+    fn path_is_separate_from_numeric_fields_and_content() {
+        let result = parse_match(b"./a:b.rs", b"12:5:33:key: value\r\n").unwrap();
+        assert_eq!(result.path, Path::new("a:b.rs"));
+        assert_eq!((result.line_num, result.col_num), (12, 5));
+        assert_eq!(result.line, "key: value");
+        assert!(parse_match(b"a.rs", b"bad:2:x").is_none());
+        assert_eq!(parse_match(b"a.rs", b"1:2:0:\n").unwrap().line, "");
     }
 
     #[test]
-    fn parses_path_line_col_and_content() {
-        let m = parse_rg_line("src/main.rs:12:5:let x = 1;", &root()).unwrap();
-        assert_eq!(m.path, PathBuf::from("src/main.rs"));
-        assert_eq!(m.line_num, 12);
-        assert_eq!(m.col_num, 5);
-        assert_eq!(m.line, "let x = 1;");
-    }
-
-    #[test]
-    fn keeps_colons_inside_the_matched_content() {
-        let m = parse_rg_line("a.rs:1:2:key: value: more", &root()).unwrap();
-        assert_eq!(m.line, "key: value: more");
-    }
-
-    #[test]
-    fn empty_content_is_a_valid_match() {
-        let m = parse_rg_line("a.rs:1:2:", &root()).unwrap();
-        assert_eq!(m.line, "");
-    }
-
-    #[test]
-    fn malformed_lines_are_rejected() {
-        assert!(parse_rg_line("no separators at all", &root()).is_none());
-        assert!(parse_rg_line("a.rs:notanumber:2:content", &root()).is_none());
-        assert!(parse_rg_line("a.rs:1:notanumber:content", &root()).is_none());
-        assert!(parse_rg_line("", &root()).is_none());
-    }
-
-    #[test]
-    fn strips_search_root_from_display_path() {
-        let root = PathBuf::from("/proj");
-        let m = parse_rg_line("/proj/src/a.rs:3:4:x", &root).unwrap();
-        assert_eq!(m.path, PathBuf::from("src/a.rs"));
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn windows_drive_letter_is_not_a_field_separator() {
-        let root = PathBuf::from(r"C:\proj");
-        let m = parse_rg_line(r"C:\proj\a.rs:10:5:content", &root).unwrap();
-        assert_eq!(m.path, PathBuf::from("a.rs"));
-        assert_eq!(m.line_num, 10);
-        assert_eq!(m.col_num, 5);
-        assert_eq!(m.line, "content");
+    fn ripgrep_reports_errors_and_enforces_both_limits() {
+        if Command::new("rg").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for file in 0..51 {
+            std::fs::write(dir.path().join(file.to_string()), "match\n".repeat(101)).unwrap();
+        }
+        let run = |pattern| {
+            let (tx, rx) = mpsc::sync_channel(RESULT_LIMIT);
+            let result = run_ripgrep(pattern, dir.path(), false, &tx, Default::default());
+            drop(tx);
+            (
+                result,
+                rx.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+            )
+        };
+        let (result, matches) = run("match");
+        result.unwrap();
+        assert_eq!(matches.len(), RESULT_LIMIT);
+        assert!(matches
+            .iter()
+            .all(|m| m.line_num <= 100 && m.byte_offset == (m.line_num as u64 - 1) * 6));
+        let (result, matches) = run("absent");
+        result.unwrap();
+        assert!(matches.is_empty());
+        assert!(run("(").0.is_err());
     }
 }
