@@ -18,7 +18,6 @@ const MAX_SEARCH_DEPTH: usize = 10;
 
 fn is_internal_bookkeeping_name(name: &str) -> bool {
     matches!(name, TRASH_INDEX_FILE_NAME | TRASH_LOCK_FILE_NAME)
-        || name.starts_with(COPY_STAGING_PREFIX)
 }
 
 /// Get file mode/permissions from metadata
@@ -118,7 +117,9 @@ pub fn spawn_recursive_scan(
         builder.add_custom_ignore_filename(".ignore");
         builder.filter_entry(|entry| {
             entry.file_name().to_str().is_none_or(|name| {
-                !is_internal_bookkeeping_name(name) && !name.starts_with(MOVE_STAGING_PREFIX)
+                !is_internal_bookkeeping_name(name)
+                    && !name.starts_with(COPY_STAGING_PREFIX)
+                    && !name.starts_with(MOVE_STAGING_PREFIX)
             })
         });
 

@@ -244,7 +244,8 @@ fn rename_new(src: &Path, dst: &Path) -> io::Result<()> {
     }
     let error = io::Error::last_os_error();
     if error.raw_os_error().is_some_and(|code| {
-        [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+        [libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+            || (code == libc::EINVAL && src.symlink_metadata().is_ok_and(|meta| !meta.is_dir()))
     }) {
         return rename_by_linking(src, dst);
     }
@@ -291,20 +292,21 @@ fn rename_by_linking(src: &Path, dst: &Path) -> io::Result<()> {
             "filesystem does not support a no-overwrite directory rename",
         ));
     }
-    if metadata.is_symlink() {
-        copy_symlink(src, dst)?;
-    } else {
-        fs::hard_link(src, dst)?;
-    }
-    fs::remove_file(src).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!(
-                "source could not be removed after publishing {}: {error}",
-                dst.display()
-            ),
-        )
-    })
+    let publish_link = |from: &Path, to: &Path| {
+        if metadata.is_symlink() {
+            copy_symlink(from, to)
+        } else {
+            fs::hard_link(from, to)
+        }
+    };
+    retire_and_publish(
+        src,
+        dst,
+        None,
+        FileIdentity::from_metadata(&metadata),
+        |original| publish_link(original, dst),
+        |original| publish_link(original, src),
+    )
 }
 
 /// Move a file or directory, falling back to copy + delete for cross-device
@@ -320,6 +322,25 @@ fn move_path(src: &Path, dst: &Path) -> io::Result<()> {
 fn move_across_devices(src: &Path, dst: &Path) -> io::Result<()> {
     let identity = FileIdentity::from_metadata(&src.symlink_metadata()?);
     let staged = stage_copy(src, dst)?;
+    let staged_entry = staged.path().join("entry");
+    retire_and_publish(
+        src,
+        dst,
+        Some(&staged_entry),
+        identity,
+        |_| rename_new(&staged_entry, dst),
+        |original| rename_new(original, src),
+    )
+}
+
+fn retire_and_publish(
+    src: &Path,
+    dst: &Path,
+    staged_entry: Option<&Path>,
+    identity: Option<FileIdentity>,
+    publish: impl FnOnce(&Path) -> io::Result<()>,
+    restore: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     let source_parent = src
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -328,33 +349,33 @@ fn move_across_devices(src: &Path, dst: &Path) -> io::Result<()> {
         .prefix(MOVE_STAGING_PREFIX)
         .tempdir_in(source_parent)?;
     let original = retired.path().join("entry");
-    let staged_entry = staged.path().join("entry");
     let recovery = serde_json::json!({
         "source": encode_origin(&absolute_path(src)),
         "destination": encode_origin(&absolute_path(dst)),
-        "staged_copy": encode_origin(&absolute_path(&staged_entry)),
+        "staged_copy": staged_entry.map(|path| encode_origin(&absolute_path(path))),
     });
     let marker = fs::File::create_new(retired.path().join("recovery.json"))?;
     serde_json::to_writer(&marker, &recovery)?;
     marker.sync_all()?;
-    // Removing the source name is a single rename on its original device.
-    // Until publication succeeds, the retired copy can be restored intact.
-    rename_new(src, &original)?;
-    let publish = original.symlink_metadata().and_then(|metadata| {
+    drop(marker);
+    // Only this operation owns the staging directory. Moving the original here
+    // reserves an intact rollback copy before any destination is published.
+    fs::rename(src, &original)?;
+    let published = original.symlink_metadata().and_then(|metadata| {
         if FileIdentity::from_metadata(&metadata) != identity {
-            return Err(io::Error::other("source was replaced while copying"));
+            return Err(io::Error::other("source was replaced before the move"));
         }
-        rename_new(&staged_entry, dst)
+        publish(&original)
     });
-    if let Err(publish_error) = publish {
-        if let Err(restore_error) = rename_new(&original, src) {
+    if let Err(publish_error) = published {
+        if let Err(restore_error) = restore(&original) {
             let preserved = retired.keep().join("entry");
             return Err(io::Error::other(format!("could not publish move ({publish_error}) or restore the original name ({restore_error}); original preserved at {}", preserved.display())));
         }
         return Err(publish_error);
     }
     // Keep the manifest if the original bytes cannot be fully removed.
-    if remove_trash_entry(&original).is_err() {
+    if original.symlink_metadata().is_ok() && remove_trash_entry(&original).is_err() {
         let _ = retired.keep();
     }
     Ok(())
@@ -1388,6 +1409,27 @@ mod tests {
         assert_eq!(fs::read_to_string(&source).unwrap(), "original");
         assert_eq!(fs::read_to_string(&destination).unwrap(), "pre-existing");
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn link_fallback_restores_source_on_conflict_then_renames_cleanly() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source.txt");
+        let destination = temp.path().join("destination.txt");
+        fs::write(&source, "original").unwrap();
+        fs::write(&destination, "occupied").unwrap();
+        assert_eq!(
+            rename_by_linking(&source, &destination).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), "original");
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "occupied");
+        fs::remove_file(&destination).unwrap();
+        rename_by_linking(&source, &destination).unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "original");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
     }
 
     #[test]
