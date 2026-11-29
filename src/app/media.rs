@@ -1,13 +1,91 @@
 //! Media file handling: ffmpeg editor and audio playback
 
-use std::io;
-use std::path::PathBuf;
+use std::io::{self, Read, Seek, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crossterm::execute;
 use crossterm::terminal::{Clear, ClearType};
 
 use super::App;
+use crate::core::entry::FileIdentity;
+
+struct FfmpegEditFile {
+    // Drop the open file before its containing directory on every exit path.
+    file: std::fs::File,
+    _directory: tempfile::TempDir,
+    path: PathBuf,
+    identity: FileIdentity,
+}
+
+impl FfmpegEditFile {
+    fn create_in(parent: &Path) -> io::Result<Self> {
+        let directory = tempfile::Builder::new()
+            .prefix("peak-fm-ffmpeg-")
+            .tempdir_in(parent)?;
+        let path = directory.path().join("recipe.yaml");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let identity = FileIdentity::from_metadata(&file.metadata()?)
+            .ok_or_else(|| io::Error::other("temporary recipe has no stable file identity"))?;
+        Ok(Self {
+            file,
+            _directory: directory,
+            path,
+            identity,
+        })
+    }
+
+    fn create() -> io::Result<Self> {
+        Self::create_in(&std::env::temp_dir())
+    }
+
+    fn path_matches_identity(&self) -> bool {
+        self.path.symlink_metadata().is_ok_and(|metadata| {
+            metadata.is_file()
+                && FileIdentity::from_metadata(&metadata) == Some(self.identity)
+        })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod ffmpeg_edit_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn recipe_creation_uses_distinct_private_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let shared = tempfile::tempdir().expect("create shared temp directory");
+        let edit = FfmpegEditFile::create_in(shared.path()).expect("create recipe");
+        let other = FfmpegEditFile::create_in(shared.path()).expect("create another recipe");
+        assert_ne!(edit.path, other.path);
+        let directory_mode = edit
+            ._directory
+            .path()
+            .metadata()
+            .expect("stat private directory")
+            .permissions()
+            .mode();
+        assert_eq!(directory_mode & 0o077, 0);
+    }
+
+    #[test]
+    fn recipe_identity_detects_path_replacement() {
+        let shared = tempfile::tempdir().expect("create shared temp directory");
+        let edit = FfmpegEditFile::create_in(shared.path()).expect("create recipe");
+        let recipe_path = edit.path.clone();
+
+        fs::remove_file(&recipe_path).expect("unlink original recipe");
+        fs::write(&recipe_path, b"replacement").expect("replace recipe path");
+
+        assert!(!edit.path_matches_identity());
+    }
+}
 
 /// Media file info from ffprobe
 pub(super) struct MediaFileInfo {
@@ -236,7 +314,6 @@ impl App {
     /// Returns true if an external program was opened
     pub fn open_ffmpeg_editor(&mut self) -> io::Result<bool> {
         use serde::Deserialize;
-        use std::fs;
 
         let Some(path) = self.current.selected_path() else {
             self.set_status("No file selected");
@@ -263,9 +340,10 @@ impl App {
         // Format times based on duration
         let (start_time, end_time) = Self::format_times_for_duration(&media_info.duration);
 
-        // Create temp YAML with template, named per-process so concurrent
-        // instances don't clobber each other's recipe.
-        let temp_path = crate::paths::ffmpeg_edit_file();
+        // Keep the recipe in a random private directory and retain its open
+        // handle so no shared-temp pathname is trusted after editor handoff.
+        let mut temp_file = FfmpegEditFile::create()?;
+        let temp_path = temp_file.path.clone();
 
         // Build streams info comment
         let streams_info = match (media_info.is_video, media_info.has_audio) {
@@ -325,7 +403,8 @@ output: "{}"
             )
         };
 
-        fs::write(&temp_path, &yaml_content)?;
+        temp_file.file.write_all(yaml_content.as_bytes())?;
+        temp_file.file.flush()?;
 
         // Store original values to detect changes
         let orig_start = start_time.clone();
@@ -333,7 +412,7 @@ output: "{}"
         let orig_fps = media_info.fps.clone();
 
         // Record mtime before editing
-        let before_mtime = fs::metadata(&temp_path)?.modified()?;
+        let before_mtime = temp_file.file.metadata()?.modified()?;
 
         // Restore terminal and open in the configured editor
         ratatui::restore();
@@ -348,20 +427,29 @@ output: "{}"
         self.needs_reinit = true;
 
         if status.is_err() {
-            let _ = fs::remove_file(&temp_path);
             self.set_status("Failed to open editor");
             return Ok(true);
         }
 
-        // Check if file was saved (mtime changed)
-        let after_mtime = fs::metadata(&temp_path)
+        // Reject a pathname the editor (or another process) replaced. Reads
+        // below stay bound to the original atomically-created file handle.
+        if !temp_file.path_matches_identity() {
+            self.set_status("Temporary FFmpeg recipe was replaced");
+            return Ok(true);
+        }
+
+        // Check if file was saved (mtime changed).
+        let after_mtime = temp_file
+            .file
+            .metadata()
             .and_then(|m| m.modified())
             .unwrap_or(before_mtime);
 
         if after_mtime > before_mtime {
             // Parse YAML and execute operations
-            let yaml_str = fs::read_to_string(&temp_path)?;
-            let _ = fs::remove_file(&temp_path);
+            let mut yaml_str = String::new();
+            temp_file.file.rewind()?;
+            temp_file.file.read_to_string(&mut yaml_str)?;
 
             // Deserialize types
             #[derive(Deserialize)]
@@ -504,7 +592,6 @@ output: "{}"
             }
         } else {
             // File wasn't saved - cancelled
-            let _ = fs::remove_file(&temp_path);
             self.set_status("Cancelled");
         }
 
