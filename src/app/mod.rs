@@ -136,28 +136,42 @@ pub struct App {
 
 /// Quote a string for the system shell so paths with spaces/specials survive.
 #[cfg(not(windows))]
-fn shell_quote(s: &str) -> String {
+fn shell_quote(s: &str) -> Result<String, &'static str> {
     // Single-quote and escape embedded single quotes as the classic '\'' .
-    format!("'{}'", s.replace('\'', "'\\''"))
+    Ok(format!("'{}'", s.replace('\'', "'\\''")))
 }
 
 #[cfg(windows)]
-fn shell_quote(s: &str) -> String {
+const WINDOWS_PERCENT_PLACEHOLDER_ERROR: &str =
+    "Shell command not run: Windows placeholder values cannot contain '%'";
+
+#[cfg(windows)]
+fn shell_quote(s: &str) -> Result<String, &'static str> {
+    // Percent expansion remains active inside cmd.exe double quotes. Reject
+    // values containing it instead of interpolating lower-trust path data.
+    if s.contains('%') {
+        return Err(WINDOWS_PERCENT_PLACEHOLDER_ERROR);
+    }
+
     // cmd.exe: wrap in double quotes, escaping any embedded ones.
-    format!("\"{}\"", s.replace('"', "\\\""))
+    Ok(format!("\"{}\"", s.replace('"', "\\\"")))
 }
 
 /// Expand the `%f`/`%d`/`%n`/`%%` placeholders in a `!` command template.
 /// `%f` = target file paths, `%n` = their base names (both shell-quoted and
 /// space-joined), `%d` = the directory, `%%` = a literal `%`. An unknown `%x`
 /// is left untouched.
-fn expand_command(template: &str, files: &[PathBuf], dir: &Path) -> String {
+fn expand_command(
+    template: &str,
+    files: &[PathBuf],
+    dir: &Path,
+) -> Result<String, &'static str> {
     let join_quoted = |items: Vec<String>| {
         items
             .iter()
             .map(|s| shell_quote(s))
-            .collect::<Vec<_>>()
-            .join(" ")
+            .collect::<Result<Vec<_>, _>>()
+            .map(|quoted| quoted.join(" "))
     };
     let files_str = || {
         join_quoted(
@@ -190,15 +204,15 @@ fn expand_command(template: &str, files: &[PathBuf], dir: &Path) -> String {
         match chars.peek() {
             Some('f') => {
                 chars.next();
-                out.push_str(&files_str());
+                out.push_str(&files_str()?);
             }
             Some('n') => {
                 chars.next();
-                out.push_str(&names_str());
+                out.push_str(&names_str()?);
             }
             Some('d') => {
                 chars.next();
-                out.push_str(&shell_quote(&dir.to_string_lossy()));
+                out.push_str(&shell_quote(&dir.to_string_lossy())?);
             }
             Some('%') => {
                 chars.next();
@@ -208,7 +222,7 @@ fn expand_command(template: &str, files: &[PathBuf], dir: &Path) -> String {
             _ => out.push('%'),
         }
     }
-    out
+    Ok(out)
 }
 
 impl App {
@@ -1825,7 +1839,13 @@ impl App {
 
         let files = self.target_paths();
         let dir = self.cwd.clone();
-        let expanded = expand_command(&template, &files, &dir);
+        let expanded = match expand_command(&template, &files, &dir) {
+            Ok(expanded) => expanded,
+            Err(message) => {
+                self.set_status(message);
+                return;
+            }
+        };
 
         // Suspend the TUI (leave raw mode, clear) for a clean handoff, like
         // spawn_tui_command_in, but run through the system shell so pipes,

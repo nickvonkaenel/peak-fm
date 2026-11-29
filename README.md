@@ -330,6 +330,10 @@ otherwise the selected entry is used.
 | `%%` | A literal `%` |
 
 Commands run through `sh -c` on Unix and `cmd /C` on Windows.
+On Windows, a command is not run when a substituted `%f`, `%n`, or `%d` value
+contains `%`, because `cmd.exe` expands percent expressions even inside double
+quotes. Literal `%%` and commands that do not substitute the affected value
+continue to work.
 
 ## Change directory on exit
 
