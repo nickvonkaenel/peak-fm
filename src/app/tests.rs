@@ -219,15 +219,21 @@ fn undo_restores_buffer_after_delete() {
 fn shell_quote_wraps_and_escapes() {
     #[cfg(not(windows))]
     {
-        assert_eq!(shell_quote("plain"), "'plain'");
-        assert_eq!(shell_quote("with space"), "'with space'");
+        assert_eq!(shell_quote("plain"), Ok("'plain'".to_string()));
+        assert_eq!(
+            shell_quote("with space"),
+            Ok("'with space'".to_string())
+        );
         // Embedded single quote -> '\'' .
-        assert_eq!(shell_quote("a'b"), r#"'a'\''b'"#);
+        assert_eq!(shell_quote("a'b"), Ok(r#"'a'\''b'"#.to_string()));
     }
     #[cfg(windows)]
     {
-        assert_eq!(shell_quote("plain"), "\"plain\"");
-        assert_eq!(shell_quote("with space"), "\"with space\"");
+        assert_eq!(shell_quote("plain"), Ok("\"plain\"".to_string()));
+        assert_eq!(
+            shell_quote("with space"),
+            Ok("\"with space\"".to_string())
+        );
     }
 }
 
@@ -237,39 +243,66 @@ fn expand_command_substitutes_placeholders() {
     let files = vec![PathBuf::from("/work/a.txt"), PathBuf::from("/work/b c.txt")];
 
     // %f -> all targets, quoted and space-joined.
-    let out = expand_command("echo %f", &files, &dir);
+    let out = expand_command("echo %f", &files, &dir).expect("expand safe paths");
     assert_eq!(
         out,
         format!(
             "echo {} {}",
-            shell_quote("/work/a.txt"),
-            shell_quote("/work/b c.txt")
+            shell_quote("/work/a.txt").expect("quote safe path"),
+            shell_quote("/work/b c.txt").expect("quote safe path")
         )
     );
 
     // %n -> base names; %d -> dir.
     assert_eq!(
-        expand_command("x %n in %d", &files, &dir),
+        expand_command("x %n in %d", &files, &dir).expect("expand safe paths"),
         format!(
             "x {} {} in {}",
-            shell_quote("a.txt"),
-            shell_quote("b c.txt"),
-            shell_quote("/work")
+            shell_quote("a.txt").expect("quote safe name"),
+            shell_quote("b c.txt").expect("quote safe name"),
+            shell_quote("/work").expect("quote safe directory")
         )
     );
 
     // %% -> literal %, unknown %z left untouched.
-    assert_eq!(expand_command("100%% %z", &files, &dir), "100% %z");
+    assert_eq!(
+        expand_command("100%% %z", &files, &dir),
+        Ok("100% %z".to_string())
+    );
 
     // No placeholder -> verbatim.
-    assert_eq!(expand_command("ls -la", &files, &dir), "ls -la");
+    assert_eq!(
+        expand_command("ls -la", &files, &dir),
+        Ok("ls -la".to_string())
+    );
 }
 
 #[test]
 fn expand_command_with_no_targets_yields_empty_f() {
     let dir = PathBuf::from("/work");
     let files: Vec<PathBuf> = Vec::new();
-    assert_eq!(expand_command("echo [%f]", &files, &dir), "echo []");
+    assert_eq!(
+        expand_command("echo [%f]", &files, &dir),
+        Ok("echo []".to_string())
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_placeholders_reject_percent_expansion() {
+    let unsafe_file = PathBuf::from(r"C:\work\100%.txt");
+    let unsafe_files = vec![unsafe_file];
+    let safe_dir = PathBuf::from(r"C:\work");
+    let unsafe_dir = PathBuf::from(r"C:\100%\work");
+    let expected = Err(WINDOWS_PERCENT_PLACEHOLDER_ERROR);
+
+    assert_eq!(expand_command("type %f", &unsafe_files, &safe_dir), expected);
+    assert_eq!(expand_command("type %n", &unsafe_files, &safe_dir), expected);
+    assert_eq!(expand_command("dir %d", &[], &unsafe_dir), expected);
+    assert_eq!(
+        expand_command("echo %%", &unsafe_files, &unsafe_dir),
+        Ok("echo %".to_string())
+    );
 }
 
 #[test]
