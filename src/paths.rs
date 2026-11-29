@@ -28,9 +28,3 @@ pub fn config_dir() -> Option<PathBuf> {
 pub fn themes_dir() -> Option<PathBuf> {
     config_dir().map(|path| path.join(THEMES_DIR_NAME))
 }
-
-/// Scratch file for the FFmpeg editor, unique per process so concurrent
-/// instances don't overwrite each other's recipe.
-pub fn ffmpeg_edit_file() -> PathBuf {
-    std::env::temp_dir().join(format!("peak-fm-ffmpeg-{}.yaml", std::process::id()))
-}
