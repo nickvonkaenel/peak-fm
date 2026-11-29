@@ -2,10 +2,10 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::Arc;
+
+mod preview;
+use preview::{PreviewLoader, SoundPreview};
 use std::time::{Duration, Instant};
 
 use crate::core::audio::{
@@ -95,103 +95,6 @@ impl ParsedQuery {
     }
 }
 
-type FileStamp = (std::time::SystemTime, u64);
-
-fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
-    let stat = std::fs::metadata(path).ok()?;
-    Some((stat.modified().ok()?, stat.len()))
-}
-
-enum PreviewResult {
-    Metadata(Option<Metadata>, Option<FileStamp>),
-    Waveform(Result<WaveformData, String>),
-}
-
-// Keep at most one running job and one replaceable request per preview lane.
-// The playback lane stays pinned while the selection-only lane follows the cursor.
-#[derive(Default)]
-struct PreviewLoader {
-    target: Option<PathBuf>,
-    stamp: Option<FileStamp>,
-    waveform: bool,
-    pending: bool,
-    running: Option<(Arc<AtomicBool>, Receiver<PreviewResult>)>,
-}
-
-impl PreviewLoader {
-    fn request(&mut self, target: Option<PathBuf>, waveform: bool) -> bool {
-        if self.target == target
-            && self.waveform == waveform
-            && (!waveform
-                || self.pending
-                || self.running.is_some()
-                || target.as_deref().and_then(file_stamp) == self.stamp)
-        {
-            return false;
-        }
-        if let Some((cancel, _)) = &self.running {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        self.pending = target.is_some();
-        self.stamp = None;
-        self.target = target;
-        self.waveform = waveform;
-        true
-    }
-
-    fn poll(&mut self, mut apply: impl FnMut(PreviewResult)) {
-        if let Some((cancel, rx)) = &self.running {
-            loop {
-                match rx.try_recv() {
-                    Ok(result) if !cancel.load(Ordering::Relaxed) => {
-                        if let PreviewResult::Metadata(_, stamp) = &result {
-                            self.stamp = *stamp;
-                        }
-                        apply(result);
-                    }
-                    Ok(_) => (),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
-                }
-            }
-            self.running = None;
-        }
-        if !std::mem::take(&mut self.pending) {
-            return;
-        }
-        let Some(path) = self.target.clone() else {
-            return;
-        };
-        let waveform = self.waveform;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = channel();
-        self.running = Some((cancel.clone(), rx));
-        std::thread::spawn(move || {
-            let stamp = if waveform { file_stamp(&path) } else { None };
-            let meta = Metadata::from_file(&path).ok();
-            if tx.send(PreviewResult::Metadata(meta, stamp)).is_err()
-                || cancel.load(Ordering::Relaxed)
-            {
-                return;
-            }
-            if waveform {
-                let result = WaveformData::generate_with_cache(&path, 400, &|| {
-                    cancel.load(Ordering::Relaxed)
-                });
-                let _ = tx.send(PreviewResult::Waveform(result));
-            }
-        });
-    }
-}
-
-impl Drop for PreviewLoader {
-    fn drop(&mut self) {
-        if let Some((cancel, _)) = &self.running {
-            cancel.store(true, Ordering::Relaxed);
-        }
-    }
-}
-
 /// State for audio browser mode
 pub struct AudioModeState {
     pub files: Vec<AudioFile>,
@@ -207,8 +110,9 @@ pub struct AudioModeState {
 
     // Playback
     pub player: Option<AudioPlayer>,
-    pub current_metadata: Option<Metadata>,
-    pub current_waveform: Option<WaveformData>,
+    current_preview: Option<Arc<SoundPreview>>,
+    info_index: Option<usize>,
+    pub displayed_position: Duration,
     pub selected_metadata: Option<Metadata>, // Metadata for selected file (not necessarily playing)
     pub autoplay: bool,
     autoplay_due: Option<Instant>,
@@ -281,8 +185,9 @@ impl AudioModeState {
             browse_mode: false,
             is_shuffled: false,
             player,
-            current_metadata: None,
-            current_waveform: None,
+            current_preview: None,
+            info_index: None,
+            displayed_position: Duration::ZERO,
             selected_metadata: None,
             autoplay,
             autoplay_due: None,
@@ -364,6 +269,8 @@ impl AudioModeState {
 
     /// Rebuild the database by rescanning all files
     pub fn rebuild_database(&mut self) {
+        self.info_index = None;
+        self.selected_metadata = None;
         self.files.clear();
         self.update_filter();
         self.scan_complete = false;
@@ -546,35 +453,93 @@ impl AudioModeState {
         if self.autoplay_due.is_some_and(|due| Instant::now() >= due) {
             self.play_selected();
         }
-        let selected_is_preview =
-            self.selected_file().map(|f| &f.path) == self.preview.target.as_ref();
-        let mut preview_error = None;
-        let mut volume_changed = false;
-        self.preview.poll(|result| match result {
-            PreviewResult::Metadata(meta, _) => {
-                if selected_is_preview {
-                    self.selected_metadata.clone_from(&meta);
-                }
-                self.current_metadata = meta;
-            }
-            PreviewResult::Waveform(Err(err)) => preview_error = Some(err),
-            PreviewResult::Waveform(Ok(waveform)) => {
-                self.normalize_gain = waveform.calculate_normalize_gain(10.0_f32.powf(-1.0 / 20.0));
-                self.current_waveform = Some(waveform);
-                volume_changed = true;
-            }
-        });
-        if let Some(err) = preview_error {
-            self.set_status(format!("Waveform unavailable: {err}"));
+        // Keep the displayed pair intact while the autoplay cursor is settling.
+        if self.autoplay_due.is_some() {
+            self.update_displayed_position();
+            return;
         }
-        if volume_changed {
+        let selected = self.filtered_indices.get(self.selected).copied();
+        let neighbors = [self.selected.checked_add(1), self.selected.checked_sub(1)]
+            .into_iter()
+            .flatten()
+            .filter(|_| self.show_waveform && selected.is_some())
+            .filter_map(|row| self.filtered_indices.get(row))
+            .map(|&idx| self.files[idx].path.as_path());
+        if let Some(ready) = self.preview.poll(neighbors) {
+            if selected.is_some_and(|i| self.files[i].path == ready.path) {
+                self.info_index = selected;
+                self.selected_metadata.clone_from(&ready.metadata);
+            }
+            if let Some(err) = &ready.error {
+                self.set_status(format!("Waveform unavailable: {err}"));
+            }
+            self.normalize_gain = ready.waveform.as_ref().map_or(1.0, |w| {
+                w.calculate_normalize_gain(10.0_f32.powf(-1.0 / 20.0))
+            });
+            self.displayed_position = Duration::ZERO;
+            self.current_preview = Some(ready);
             self.update_volume();
         }
-        self.selection_info.poll(|result| {
-            if let PreviewResult::Metadata(meta, _) = result {
-                self.selected_metadata = meta;
+        self.update_displayed_position();
+        if let Some(ready) = self.selection_info.poll([]) {
+            if selected.is_some_and(|i| self.files[i].path == ready.path) {
+                self.info_index = selected;
+                self.selected_metadata.clone_from(&ready.metadata);
             }
-        });
+        }
+        if selected.is_none() && !self.filter_pending() && self.scan_complete {
+            self.info_index = None;
+            self.selected_metadata = None;
+            if self.preview.target.is_none() {
+                self.current_preview = None;
+            }
+        }
+    }
+
+    fn update_displayed_position(&mut self) {
+        if let Some(player) = &self.player {
+            if self.displayed_path().is_some()
+                && player.current_file().as_deref() == self.displayed_path()
+            {
+                self.displayed_position = if player.is_stopped() {
+                    Duration::ZERO
+                } else {
+                    player.elapsed()
+                };
+            }
+        }
+    }
+
+    pub fn info_file(&self) -> Option<&AudioFile> {
+        self.info_index.and_then(|idx| self.files.get(idx))
+    }
+
+    pub fn displayed_path(&self) -> Option<&std::path::Path> {
+        self.current_preview.as_ref().map(|p| p.path.as_path())
+    }
+
+    pub fn displayed_waveform(&self) -> Option<&WaveformData> {
+        self.current_preview.as_ref()?.waveform.as_ref()
+    }
+
+    pub fn displayed_metadata(&self) -> Option<&Metadata> {
+        self.current_preview.as_ref()?.metadata.as_ref()
+    }
+
+    fn playback_data(&self) -> Option<(&WaveformData, &Metadata, &AudioPlayer)> {
+        let player = self.player.as_ref()?;
+        let preview = self.current_preview.as_ref()?;
+        if self.preview.pending
+            || self.preview.target.as_ref() != Some(&preview.path)
+            || player.current_file().as_ref() != Some(&preview.path)
+        {
+            return None;
+        }
+        Some((
+            preview.waveform.as_ref()?,
+            preview.metadata.as_ref()?,
+            player,
+        ))
     }
 
     /// Poll for analyzer frames (called from main event loop)
@@ -822,7 +787,6 @@ impl AudioModeState {
     fn selection_moved(&mut self) {
         self.restore_selection = None;
         if self.autoplay && self.player.is_some() {
-            self.selected_metadata = None;
             self.selection_info.request(None, false);
             self.autoplay_due = Some(Instant::now() + Duration::from_millis(65));
         } else {
@@ -883,6 +847,7 @@ impl AudioModeState {
         if let Some(player) = &self.player {
             player.stop();
         }
+        self.displayed_position = Duration::ZERO;
         self.generate_waveform_for_selected();
         // Fade-to-zero is now handled by poll_analyzer()
     }
@@ -974,11 +939,9 @@ impl AudioModeState {
             return;
         }
 
-        let (waveform, metadata, player) =
-            match (&self.current_waveform, &self.current_metadata, &self.player) {
-                (Some(w), Some(m), Some(p)) => (w, m, p),
-                _ => return,
-            };
+        let Some((waveform, metadata, player)) = self.playback_data() else {
+            return;
+        };
 
         let duration = match metadata.duration {
             Some(d) => d,
@@ -1010,11 +973,9 @@ impl AudioModeState {
             return;
         }
 
-        let (waveform, metadata, player) =
-            match (&self.current_waveform, &self.current_metadata, &self.player) {
-                (Some(w), Some(m), Some(p)) => (w, m, p),
-                _ => return,
-            };
+        let Some((waveform, metadata, player)) = self.playback_data() else {
+            return;
+        };
 
         let duration = match metadata.duration {
             Some(d) => d,
@@ -1053,11 +1014,9 @@ impl AudioModeState {
         }
 
         // Get required components
-        let (waveform, metadata, player) =
-            match (&self.current_waveform, &self.current_metadata, &self.player) {
-                (Some(w), Some(m), Some(p)) => (w, m, p),
-                _ => return,
-            };
+        let Some((waveform, metadata, player)) = self.playback_data() else {
+            return;
+        };
 
         // Only check during active playback
         if !player.is_playing() || player.is_seeking() {
@@ -1075,8 +1034,6 @@ impl AudioModeState {
                 return;
             }
         }
-        self.last_silence_check = Some(std::time::Instant::now());
-
         // Get current position as ratio (0.0 - 1.0)
         let current_pos = player.get_position();
         let current_ratio = current_pos.as_secs_f32() / duration.as_secs_f32();
@@ -1093,11 +1050,10 @@ impl AudioModeState {
                     let new_pos =
                         std::time::Duration::from_secs_f32(next_ratio * duration.as_secs_f32());
                     player.seek(new_pos);
-                    // Reset check timer after seeking
-                    self.last_silence_check = Some(std::time::Instant::now());
                 }
             }
         }
+        self.last_silence_check = Some(Instant::now());
     }
 
     /// Toggle autoplay mode
@@ -1248,10 +1204,7 @@ impl AudioModeState {
         self.autoplay_due = None;
         let path = self.selected_file().map(|file| file.path.clone());
         if (self.is_playing() || self.is_paused()) && path != self.preview.target {
-            if path.is_none() || self.selection_info.target != path {
-                self.selection_info.request(path, false);
-                self.selected_metadata = None;
-            }
+            self.selection_info.request(path, false);
             return;
         }
         self.request_preview(
@@ -1262,13 +1215,14 @@ impl AudioModeState {
 
     fn request_preview(&mut self, path: Option<PathBuf>, waveform: bool) {
         self.selection_info.request(None, false);
-        if self.preview.request(path, waveform) {
-            self.current_metadata = None;
-            self.current_waveform = None;
+        self.preview.request(path, waveform);
+        if self.preview.pending || self.preview.target.is_none() {
             self.normalize_gain = 1.0;
             self.update_volume();
+        } else if let Some(preview) = &self.current_preview {
+            self.info_index = self.filtered_indices.get(self.selected).copied();
+            self.selected_metadata.clone_from(&preview.metadata);
         }
-        self.selected_metadata.clone_from(&self.current_metadata);
     }
 
     /// Adjust scroll offset to keep selection visible
@@ -1306,16 +1260,6 @@ impl AudioModeState {
                 self.status_time = None;
             }
         }
-    }
-
-    /// Get playback position as ratio (0.0-1.0)
-    pub fn get_progress(&self) -> f32 {
-        if let (Some(player), Some(metadata)) = (&self.player, &self.current_metadata) {
-            if let Some(duration) = metadata.duration {
-                return player.progress(duration);
-            }
-        }
-        0.0
     }
 
     /// Check if currently playing
@@ -1620,6 +1564,62 @@ mod browser_tests {
     }
 
     #[test]
+    fn cold_browse_keeps_the_last_pair_and_warms_filtered_neighbors() {
+        let root = tempfile::tempdir().unwrap();
+        for name in [
+            "1-hit.wav",
+            "2-skip.wav",
+            "3-hit.wav",
+            "4-hit.wav",
+            "5-hit.wav",
+        ] {
+            crate::core::audio::write_test_wave(&root.path().join(name));
+        }
+        let mut state =
+            AudioModeState::new(root.path().to_owned(), false, false, false, 1.0, false);
+        state.start_scan();
+        state.search_push_char('h');
+        let first = root.path().join("1-hit.wav");
+        let middle = root.path().join("3-hit.wav");
+        let last = root.path().join("5-hit.wav");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !state.preview.has_warm_waveform(&middle) {
+            assert!(Instant::now() < deadline);
+            state.poll_scan();
+            state.poll_waveform();
+            std::thread::yield_now();
+        }
+        assert!(!state.db_loaded);
+        assert!(!state
+            .preview
+            .has_warm_waveform(&root.path().join("2-skip.wav")));
+        assert_eq!(state.displayed_path(), Some(first.as_path()));
+        state.move_down();
+        state.poll_waveform();
+        assert_eq!(state.displayed_path(), Some(middle.as_path()));
+        assert!(state.displayed_waveform().is_some());
+        assert_eq!(state.info_file().unwrap().path, middle);
+
+        state.move_to_bottom();
+        state.poll_waveform(); // the cold request has started
+        assert_eq!(state.displayed_path(), Some(middle.as_path()));
+        assert_eq!(state.info_file().unwrap().path, middle);
+        assert!(state.selected_metadata.is_some());
+        while state.displayed_path() != Some(last.as_path()) {
+            assert!(Instant::now() < deadline);
+            assert_eq!(state.info_file().unwrap().path, middle);
+            assert!(state.displayed_waveform().is_some());
+            state.poll_waveform();
+        }
+        assert!(state.displayed_waveform().is_some());
+        assert_eq!(state.info_file().unwrap().path, last);
+        state.search_push_char('z');
+        state.poll_scan();
+        state.poll_waveform();
+        assert!(state.info_file().is_none() && state.displayed_waveform().is_none());
+    }
+
+    #[test]
     fn uncached_walk_streams_in_path_order() {
         let root = tempfile::tempdir().unwrap();
         for name in [
@@ -1681,20 +1681,6 @@ mod browser_tests {
         state.jump_to_random();
         assert_eq!(state.filtered_indices, [0, 1, 2, 4, 5]);
         assert_eq!(state.selected_file().unwrap().path, path);
-    }
-
-    #[test]
-    fn superseded_preview_ignores_results_even_when_revisiting_same_path() {
-        let mut loader = PreviewLoader::default();
-        loader.request(Some("a.wav".into()), true);
-        let (tx, rx) = channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        loader.running = Some((cancel.clone(), rx));
-        loader.request(Some("b.wav".into()), true);
-        loader.request(Some("a.wav".into()), true);
-        tx.send(PreviewResult::Metadata(None, None)).unwrap();
-        loader.poll(|_| panic!("applied superseded metadata"));
-        assert!(loader.pending && cancel.load(Ordering::Relaxed));
     }
 }
 

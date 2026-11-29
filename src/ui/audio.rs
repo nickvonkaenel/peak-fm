@@ -411,7 +411,7 @@ fn render_file_section(frame: &mut Frame, state: &AudioModeState, area: Rect) {
     // Calculate available width for text wrapping (minus borders)
     let text_width = area.width.saturating_sub(3) as usize;
 
-    let file_lines: Vec<Line> = if let Some(file) = state.selected_file() {
+    let file_lines: Vec<Line> = if let Some(file) = state.info_file() {
         let mut lines = vec![];
         let mut full_path = file.path.to_string_lossy().to_string();
         // Strip Windows extended path prefix (\\?\) if present
@@ -440,7 +440,7 @@ fn render_description_section(frame: &mut Frame, state: &AudioModeState, area: R
     // Calculate available width for text wrapping (minus borders)
     let text_width = area.width.saturating_sub(3) as usize;
 
-    let desc_lines: Vec<Line> = if let Some(file) = state.selected_file() {
+    let desc_lines: Vec<Line> = if let Some(file) = state.info_file() {
         let mut lines = vec![];
         // Try file description first (from database)
         let description = if let Some(desc) = &file.description {
@@ -732,95 +732,65 @@ fn render_waveform_fsf(frame: &mut Frame, area: Rect, app: &App, show_analyzer: 
     };
 
     // Build title bar content
-    let (left_title, right_title) = if let Some(player) = &state.player {
-        if let Some(file_path) = player.current_file() {
-            // Determine icon based on playback state
-            // Use U+FE0E variation selector to force text presentation (not emoji)
-            let icon = if player.is_playing() {
-                "▶\u{FE0E}"
-            } else if player.is_paused() {
-                "⏸\u{FE0E}"
-            } else {
-                "⏹\u{FE0E}"
-            };
-
-            // Get current position and total duration
-            let current_pos = player.elapsed();
-            let total_duration = if let Some(waveform) = &state.current_waveform {
-                waveform
-                    .duration
-                    .or_else(|| state.current_metadata.as_ref().and_then(|m| m.duration))
-            } else {
-                state.current_metadata.as_ref().and_then(|m| m.duration)
-            }
-            .unwrap_or(Duration::from_secs(0));
-
-            let current_time = format_time_precise(current_pos);
-            let total_time = format_time_precise(total_duration);
-
-            // Get filename
-            let filename = file_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Unknown");
-
-            // Build right text first to know its width
-            let right_text = format!(
-                " Vol: {:+.0} dB | Pitch: {:+.0} st ",
-                state.volume_db, state.pitch_semitones
-            );
-            let right_width = right_text.chars().count();
-
-            // Calculate available width for left text
-            let total_width = area.width as usize;
-            let reserved_right = right_width + 2; // +2 for safety margin
-            let available_left = total_width.saturating_sub(reserved_right);
-
-            // Build left text prefix (without filename)
-            let left_prefix = format!(" {} {} / {} - ", icon, current_time, total_time);
-            let prefix_width = left_prefix.chars().count();
-
-            // Calculate max filename width
-            let max_filename_width = available_left.saturating_sub(prefix_width + 1); // +1 for trailing space
-
-            // Truncate filename if needed
-            let truncated_filename = if filename.chars().count() > max_filename_width {
-                let mut chars: Vec<char> = filename
-                    .chars()
-                    .take(max_filename_width.saturating_sub(1))
-                    .collect();
-                chars.push('…');
-                chars.into_iter().collect::<String>()
-            } else {
-                filename.to_string()
-            };
-
-            let left_text = format!("{}{} ", left_prefix, truncated_filename);
-
-            (
-                Line::from(left_text).left_aligned(),
-                Line::from(right_text).right_aligned(),
-            )
+    let right_text = format!(
+        " Vol: {:+.0} dB | Pitch: {:+.0} st ",
+        state.volume_db, state.pitch_semitones
+    );
+    let total_duration = state
+        .displayed_waveform()
+        .and_then(|w| w.duration)
+        .or_else(|| state.displayed_metadata().and_then(|m| m.duration))
+        .unwrap_or(Duration::ZERO);
+    let left_title = if let Some(file_path) = state.displayed_path() {
+        let icon = if state.is_playing() {
+            "▶\u{FE0E}"
+        } else if state.is_paused() {
+            "⏸\u{FE0E}"
         } else {
-            (
-                Line::from(" Waveform ").left_aligned(),
-                Line::from(format!(
-                    " Vol: {:+.0} dB | Pitch: {:+.0} st ",
-                    state.volume_db, state.pitch_semitones
-                ))
-                .right_aligned(),
-            )
-        }
+            "⏹\u{FE0E}"
+        };
+        let current_time = format_time_precise(state.displayed_position);
+        let total_time = format_time_precise(total_duration);
+
+        // Get filename
+        let filename = file_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Unknown");
+
+        let right_width = right_text.chars().count();
+
+        // Calculate available width for left text
+        let total_width = area.width as usize;
+        let reserved_right = right_width + 2; // +2 for safety margin
+        let available_left = total_width.saturating_sub(reserved_right);
+
+        // Build left text prefix (without filename)
+        let left_prefix = format!(" {} {} / {} - ", icon, current_time, total_time);
+        let prefix_width = left_prefix.chars().count();
+
+        // Calculate max filename width
+        let max_filename_width = available_left.saturating_sub(prefix_width + 1); // +1 for trailing space
+
+        // Truncate filename if needed
+        let truncated_filename = if filename.chars().count() > max_filename_width {
+            let mut chars: Vec<char> = filename
+                .chars()
+                .take(max_filename_width.saturating_sub(1))
+                .collect();
+            chars.push('…');
+            chars.into_iter().collect::<String>()
+        } else {
+            filename.to_string()
+        };
+
+        let left_text = format!("{}{} ", left_prefix, truncated_filename);
+
+        Line::from(left_text).left_aligned()
     } else {
-        (
-            Line::from(" Waveform ").left_aligned(),
-            Line::from(format!(
-                " Vol: {:+.0} dB | Pitch: {:+.0} st ",
-                state.volume_db, state.pitch_semitones
-            ))
-            .right_aligned(),
-        )
+        Line::from(" Waveform ").left_aligned()
     };
+    let right_title = Line::from(right_text).right_aligned();
 
     // Get inner area (accounting for borders)
     let inner = area.inner(Margin {
@@ -842,7 +812,7 @@ fn render_waveform_fsf(frame: &mut Frame, area: Rect, app: &App, show_analyzer: 
     };
 
     // Build waveform content
-    let waveform_lines: Vec<Line> = if let Some(waveform) = &state.current_waveform {
+    let waveform_lines: Vec<Line> = if let Some(waveform) = state.displayed_waveform() {
         if waveform.is_empty() {
             vec![]
         } else {
@@ -867,10 +837,11 @@ fn render_waveform_fsf(frame: &mut Frame, area: Rect, app: &App, show_analyzer: 
                 .collect();
 
             // Calculate current playback position
-            let current_pos = if state.is_playing() || state.is_paused() {
-                (state.get_progress() * available_width as f32) as usize
-            } else {
+            let current_pos = if total_duration.is_zero() {
                 0
+            } else {
+                (state.displayed_position.as_secs_f32() / total_duration.as_secs_f32()
+                    * available_width as f32) as usize
             };
 
             // Build waveform lines - rectified (absolute value), bottom to top

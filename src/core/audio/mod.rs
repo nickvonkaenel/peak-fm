@@ -13,7 +13,7 @@ pub use waveform::WaveformData;
 pub(crate) mod worker;
 
 #[cfg(test)]
-fn write_test_wave(path: &std::path::Path) -> Vec<i16> {
+pub(crate) fn write_test_wave(path: &std::path::Path) -> Vec<i16> {
     let samples: Vec<i16> = (0..10_010)
         .map(|i| ((i * 127) % 30_000 - 15_000) as i16)
         .collect();
