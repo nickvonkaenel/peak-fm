@@ -9,10 +9,25 @@ use crate::input::{GitCommitDraft, Mode};
 
 use super::App;
 
-fn git(directory: &Path, args: &[&str]) -> Result<Output, String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(directory)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GitExecution {
+    Inspect,
+    UserAction,
+}
+
+fn git_command(directory: &Path, args: &[&str], execution: GitExecution) -> Command {
+    let mut command = Command::new("git");
+    if execution == GitExecution::Inspect {
+        // Command-line configuration has higher precedence than repository-local
+        // configuration. Read-only UI actions must not run a configured fsmonitor.
+        command.args(["-c", "core.fsmonitor=false"]);
+    }
+    command.args(args).current_dir(directory);
+    command
+}
+
+fn git(directory: &Path, args: &[&str], execution: GitExecution) -> Result<Output, String> {
+    let output = git_command(directory, args, execution)
         .output()
         .map_err(|error| error.to_string())?;
     if output.status.success() {
@@ -31,7 +46,11 @@ fn git(directory: &Path, args: &[&str]) -> Result<Output, String> {
 }
 
 fn repository_for(directory: &Path) -> Result<PathBuf, String> {
-    let output = git(directory, &["rev-parse", "--show-toplevel"])?;
+    let output = git(
+        directory,
+        &["rev-parse", "--show-toplevel"],
+        GitExecution::Inspect,
+    )?;
     let root = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
     #[cfg(unix)]
     let root = {
@@ -53,9 +72,15 @@ fn status_lines(repository: &Path, all: bool) -> Result<Vec<String>, String> {
     let args = if all {
         &["status", "--porcelain", "--untracked-files=all"][..]
     } else {
-        &["diff", "--cached", "--name-status"][..]
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--cached",
+            "--name-status",
+        ][..]
     };
-    let output = git(repository, args)?;
+    let output = git(repository, args, GitExecution::Inspect)?;
     Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter(|line| !line.is_empty())
@@ -65,10 +90,19 @@ fn status_lines(repository: &Path, all: bool) -> Result<Vec<String>, String> {
 
 fn commit(draft: &GitCommitDraft) -> Result<(), String> {
     if draft.all {
-        git(&draft.repository, &["add", "-A"]).map_err(|error| format!("Stage files: {error}"))?;
+        git(
+            &draft.repository,
+            &["add", "-A"],
+            GitExecution::UserAction,
+        )
+        .map_err(|error| format!("Stage files: {error}"))?;
     }
-    git(&draft.repository, &["commit", "-m", &draft.message])
-        .map_err(|error| format!("Commit: {error}"))?;
+    git(
+        &draft.repository,
+        &["commit", "-m", &draft.message],
+        GitExecution::UserAction,
+    )
+    .map_err(|error| format!("Commit: {error}"))?;
     Ok(())
 }
 
@@ -112,7 +146,9 @@ impl App {
             self.set_status("A Git operation is already running");
             return Ok(());
         }
-        match repository_for(&self.cwd).and_then(|repository| git(&repository, &["pull"])) {
+        match repository_for(&self.cwd).and_then(|repository| {
+            git(&repository, &["pull"], GitExecution::UserAction)
+        }) {
             Ok(output)
                 if String::from_utf8_lossy(&output.stdout).contains("Already up to date") =>
             {
@@ -143,7 +179,7 @@ impl App {
         self.set_status("Pushing...");
         self.pending_git = Some(rx);
         thread::spawn(move || {
-            let message = match git(&repository, &["push"]) {
+            let message = match git(&repository, &["push"], GitExecution::UserAction) {
                 Ok(_) => "Push successful".to_owned(),
                 Err(error) => format!("Push failed: {error}"),
             };
@@ -165,10 +201,12 @@ impl App {
         self.pending_git = Some(rx);
         thread::spawn(move || {
             let message = match commit(&draft) {
-                Ok(()) if draft.auto_push => match git(&draft.repository, &["push"]) {
-                    Ok(_) => "Commit and push successful".to_owned(),
-                    Err(error) => format!("Committed, but push failed: {error}"),
-                },
+                Ok(()) if draft.auto_push => {
+                    match git(&draft.repository, &["push"], GitExecution::UserAction) {
+                        Ok(_) => "Commit and push successful".to_owned(),
+                        Err(error) => format!("Committed, but push failed: {error}"),
+                    }
+                }
                 Ok(()) => "Commit successful".to_owned(),
                 Err(error) => error,
             };
@@ -183,6 +221,41 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
+    fn command_args(command: &Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn inspection_disables_repository_fsmonitor() {
+        let command = git_command(
+            Path::new("repository"),
+            &["status", "--porcelain"],
+            GitExecution::Inspect,
+        );
+
+        assert_eq!(
+            command_args(&command),
+            ["-c", "core.fsmonitor=false", "status", "--porcelain"].map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn user_action_keeps_repository_configuration() {
+        let command = git_command(
+            Path::new("repository"),
+            &["commit", "-m", "message"],
+            GitExecution::UserAction,
+        );
+
+        assert_eq!(
+            command_args(&command),
+            ["commit", "-m", "message"].map(str::to_owned)
+        );
+    }
+
     #[test]
     fn commit_uses_repository_resolved_for_preview() {
         if Command::new("git").arg("--version").output().is_err() {
@@ -194,18 +267,44 @@ mod tests {
         fs::create_dir(&nested).unwrap();
 
         for (repository, name) in [(&outer, "outer.txt"), (&nested, "inner.txt")] {
-            git(repository, &["init", "-q"]).unwrap();
-            git(repository, &["config", "user.name", "Peak Test"]).unwrap();
+            git(
+                repository,
+                &["init", "-q"],
+                GitExecution::UserAction,
+            )
+            .unwrap();
+            git(
+                repository,
+                &["config", "user.name", "Peak Test"],
+                GitExecution::UserAction,
+            )
+            .unwrap();
             git(
                 repository,
                 &["config", "user.email", "peak@example.invalid"],
+                GitExecution::UserAction,
             )
             .unwrap();
-            git(repository, &["config", "commit.gpgsign", "false"]).unwrap();
+            git(
+                repository,
+                &["config", "commit.gpgsign", "false"],
+                GitExecution::UserAction,
+            )
+            .unwrap();
             fs::create_dir(repository.join(".git/test-hooks")).unwrap();
-            git(repository, &["config", "core.hooksPath", ".git/test-hooks"]).unwrap();
+            git(
+                repository,
+                &["config", "core.hooksPath", ".git/test-hooks"],
+                GitExecution::UserAction,
+            )
+            .unwrap();
             fs::write(repository.join(name), name).unwrap();
-            git(repository, &["add", "--", name]).unwrap();
+            git(
+                repository,
+                &["add", "--", name],
+                GitExecution::UserAction,
+            )
+            .unwrap();
         }
 
         let mut app = App::new(outer.clone(), false, false, None, None).unwrap();
@@ -234,7 +333,17 @@ mod tests {
             .unwrap()
             .recv_timeout(std::time::Duration::from_secs(5));
         assert_eq!(result.unwrap(), "Commit successful");
-        assert!(git(&nested, &["rev-parse", "--verify", "HEAD"]).is_ok());
-        assert!(git(&outer, &["rev-parse", "--verify", "HEAD"]).is_err());
+        assert!(git(
+            &nested,
+            &["rev-parse", "--verify", "HEAD"],
+            GitExecution::Inspect,
+        )
+        .is_ok());
+        assert!(git(
+            &outer,
+            &["rev-parse", "--verify", "HEAD"],
+            GitExecution::Inspect,
+        )
+        .is_err());
     }
 }
