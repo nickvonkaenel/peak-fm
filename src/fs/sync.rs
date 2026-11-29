@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,8 @@ use crate::paths::APP_DIR_NAME;
 use crate::paths::{
     COPY_STAGING_PREFIX, MOVE_STAGING_PREFIX, TRASH_INDEX_FILE_NAME, TRASH_LOCK_FILE_NAME,
 };
+
+use super::destination::{Destination, Directory, StagingDirectory};
 
 /// Name of the hidden bookkeeping file inside the trash that maps each trashed
 /// entry to the absolute path it was deleted from, so it can be restored.
@@ -221,70 +224,55 @@ fn is_symlink(path: &Path) -> bool {
 /// Rename without allowing a concurrent creator to lose its destination.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn rename_new(src: &Path, dst: &Path) -> io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let src_c = CString::new(src.as_os_str().as_bytes())?;
-    let dst_c = CString::new(dst.as_os_str().as_bytes())?;
-    // SAFETY: both pointers refer to live, NUL-terminated pathnames.
-    #[cfg(target_os = "macos")]
-    let result = unsafe { libc::renamex_np(src_c.as_ptr(), dst_c.as_ptr(), libc::RENAME_EXCL) };
-    #[cfg(target_os = "linux")]
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            src_c.as_ptr(),
-            libc::AT_FDCWD,
-            dst_c.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
+    let destination = Destination::resolve(dst)?;
+    rename_new_into(src, &destination)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn rename_new_into(src: &Path, destination: &Destination) -> io::Result<()> {
+    let error = match destination.rename_from_path(src) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
     };
-    if result == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
     if error.raw_os_error().is_some_and(|code| {
         [libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
             || (code == libc::EINVAL && src.symlink_metadata().is_ok_and(|meta| !meta.is_dir()))
     }) {
-        return rename_by_linking(src, dst);
+        return rename_by_linking_into(src, destination);
     }
     Err(error)
 }
 
 #[cfg(windows)]
 fn rename_new(src: &Path, dst: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::{
-        core::PCWSTR,
-        Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS},
-    };
-    let wide = |path: &Path| {
-        path.as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect::<Vec<_>>()
-    };
-    let src = wide(src);
-    let dst = wide(dst);
-    // SAFETY: both pointers refer to live, terminated UTF-16 pathnames.
-    unsafe {
-        MoveFileExW(
-            PCWSTR(src.as_ptr()),
-            PCWSTR(dst.as_ptr()),
-            MOVE_FILE_FLAGS(0),
-        )
-    }
-    .map_err(|error| io::Error::from_raw_os_error(error.code().0 & 0xffff))
+    let destination = Destination::resolve(dst)?;
+    rename_new_into(src, &destination)
+}
+
+#[cfg(windows)]
+fn rename_new_into(src: &Path, destination: &Destination) -> io::Result<()> {
+    destination.rename_from_path(src)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn rename_new(src: &Path, dst: &Path) -> io::Result<()> {
-    rename_by_linking(src, dst)
+    let destination = Destination::resolve(dst)?;
+    rename_new_into(src, &destination)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn rename_new_into(src: &Path, destination: &Destination) -> io::Result<()> {
+    rename_by_linking_into(src, destination)
+}
+
+#[cfg(all(not(windows), test))]
+fn rename_by_linking(src: &Path, dst: &Path) -> io::Result<()> {
+    let destination = Destination::resolve(dst)?;
+    rename_by_linking_into(src, &destination)
 }
 
 #[cfg(not(windows))]
-fn rename_by_linking(src: &Path, dst: &Path) -> io::Result<()> {
+fn rename_by_linking_into(src: &Path, destination: &Destination) -> io::Result<()> {
     let metadata = src.symlink_metadata()?;
     if metadata.is_dir() {
         return Err(io::Error::new(
@@ -292,45 +280,55 @@ fn rename_by_linking(src: &Path, dst: &Path) -> io::Result<()> {
             "filesystem does not support a no-overwrite directory rename",
         ));
     }
-    let publish_link = |from: &Path, to: &Path| {
-        if metadata.is_symlink() {
-            copy_symlink(from, to)
-        } else {
-            fs::hard_link(from, to)
-        }
-    };
+    let source_destination = Destination::resolve(src)?;
     retire_and_publish(
         src,
-        dst,
+        destination.path(),
         None,
         FileIdentity::from_metadata(&metadata),
-        |original| publish_link(original, dst),
-        |original| publish_link(original, src),
+        |original| destination.link_from_path(original),
+        |original| source_destination.link_from_path(original),
     )
 }
 
 /// Move a file or directory, falling back to copy + delete for cross-device
 /// moves (external drives, different filesystems).
 fn move_path(src: &Path, dst: &Path) -> io::Result<()> {
-    match rename_new(src, dst) {
+    let destination = Destination::resolve(dst)?;
+    move_path_into(src, &destination)
+}
+
+fn move_path_into(src: &Path, destination: &Destination) -> io::Result<()> {
+    match rename_new_into(src, destination) {
         Ok(()) => Ok(()),
-        Err(e) if is_cross_device_error(&e) => move_across_devices(src, dst),
+        Err(e) if is_cross_device_error(&e) => move_across_devices_into(src, destination),
         Err(e) => Err(e),
     }
 }
 
+#[cfg(test)]
 fn move_across_devices(src: &Path, dst: &Path) -> io::Result<()> {
+    let destination = Destination::resolve(dst)?;
+    move_across_devices_into(src, &destination)
+}
+
+fn move_across_devices_into(src: &Path, destination: &Destination) -> io::Result<()> {
+    destination.ensure_absent()?;
     let identity = FileIdentity::from_metadata(&src.symlink_metadata()?);
-    let staged = stage_copy(src, dst)?;
-    let staged_entry = staged.path().join("entry");
-    retire_and_publish(
+    let staged = stage_copy_into(src, destination)?;
+    let staged_entry = staged.entry_path();
+    let result = retire_and_publish(
         src,
-        dst,
+        destination.path(),
         Some(&staged_entry),
         identity,
-        |_| rename_new(&staged_entry, dst),
+        |_| destination.rename_from_dir(staged.directory(), OsStr::new("entry")),
         |original| rename_new(original, src),
-    )
+    );
+    if result.is_ok() {
+        let _ = staged.remove_if_empty();
+    }
+    result
 }
 
 fn retire_and_publish(
@@ -630,11 +628,6 @@ pub fn restore_from_trash(entry: &Path, fallback_dir: &Path) -> io::Result<PathB
             None => fallback_dir.join(strip_trash_prefix(&trash_name)),
         };
 
-        // The original directory may have been removed since the delete.
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
         let dest = unique_destination(&target);
         move_path(entry, &dest)?;
 
@@ -879,12 +872,6 @@ pub fn apply_operations(ops: &[FsOperation]) -> io::Result<()> {
             }
             FsOperation::Rename { from, to } => {
                 let to: PathBuf = to.components().collect();
-                // Create parent directory if it doesn't exist
-                if let Some(parent) = to.parent() {
-                    if !parent.as_os_str().is_empty() && !parent.exists() {
-                        fs::create_dir_all(parent)?;
-                    }
-                }
                 if let Err(e) = move_path(from, &to) {
                     let name = from.file_name().and_then(|n| n.to_str()).unwrap_or("file");
                     return Err(io::Error::new(
@@ -895,16 +882,13 @@ pub fn apply_operations(ops: &[FsOperation]) -> io::Result<()> {
             }
             FsOperation::Create { path, is_dir } => {
                 let path: PathBuf = path.components().collect();
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent)?;
+                let result = Destination::resolve(&path).and_then(|destination| {
+                    if *is_dir {
+                        destination.create_dir().map(|_| ())
+                    } else {
+                        destination.create_file().map(|_| ())
                     }
-                }
-                let result = if *is_dir {
-                    fs::create_dir(&path)
-                } else {
-                    fs::File::create_new(&path).map(|_| ())
-                };
+                });
 
                 if let Err(e) = result {
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
@@ -1089,49 +1073,64 @@ pub fn empty_trash() -> io::Result<usize> {
     })
 }
 
-fn copy_symlink(src: &Path, dst: &Path) -> io::Result<()> {
+fn copy_symlink_into(src: &Path, destination: &Directory, name: &OsStr) -> io::Result<()> {
     let target = fs::read_link(src)?;
-    #[cfg(unix)]
-    return std::os::unix::fs::symlink(target, dst);
+    #[cfg(not(windows))]
+    let is_dir = false;
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::{symlink_dir, symlink_file, FileTypeExt};
-        if src.symlink_metadata()?.file_type().is_symlink_dir() {
-            symlink_dir(target, dst)
-        } else {
-            symlink_file(target, dst)
-        }
-    }
+    let is_dir = {
+        use std::os::windows::fs::FileTypeExt;
+        src.symlink_metadata()?.file_type().is_symlink_dir()
+    };
+    destination.create_symlink(&target, name, is_dir)
 }
 
 fn copy_new(src: &Path, dst: &Path) -> io::Result<()> {
-    let staged = stage_copy(src, dst)?;
-    rename_new(&staged.path().join("entry"), dst)
+    let destination = Destination::resolve(dst)?;
+    copy_new_into(src, &destination)
 }
 
-fn stage_copy(src: &Path, dst: &Path) -> io::Result<tempfile::TempDir> {
-    let parent = dst
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let staging = tempfile::Builder::new()
-        .prefix(COPY_STAGING_PREFIX)
-        .tempdir_in(parent)?;
-    let dst = staging.path().join("entry");
+fn copy_new_into(src: &Path, destination: &Destination) -> io::Result<()> {
+    destination.ensure_absent()?;
+    let staged = stage_copy_into(src, destination)?;
+    let result = destination.rename_from_dir(staged.directory(), OsStr::new("entry"));
+    if result.is_ok() {
+        let _ = staged.remove_if_empty();
+    }
+    result
+}
+
+fn stage_copy_into(src: &Path, destination: &Destination) -> io::Result<StagingDirectory> {
+    let staging = destination.staging_dir(COPY_STAGING_PREFIX)?;
     let meta = src.symlink_metadata()?;
-    if meta.is_symlink() {
-        copy_symlink(src, &dst)?;
+    let result = if meta.is_symlink() {
+        copy_symlink_into(src, staging.directory(), OsStr::new("entry"))
     } else if meta.is_dir() {
-        fs::create_dir(&dst)?;
-        copy_dir_recursive(src, &dst)?;
+        staging
+            .directory()
+            .create_dir(OsStr::new("entry"))
+            .and_then(|directory| copy_dir_recursive(src, &directory))
     } else {
-        copy_regular_file_new(src, &dst, &meta)?;
+        copy_regular_file_new(
+            src,
+            staging.directory(),
+            OsStr::new("entry"),
+            &meta,
+        )
+    };
+    if let Err(error) = result {
+        let _ = staging.remove_if_empty();
+        return Err(error);
     }
     Ok(staging)
 }
 
-fn copy_regular_file_new(src: &Path, dst: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+fn copy_regular_file_new(
+    src: &Path,
+    destination: &Directory,
+    name: &OsStr,
+    metadata: &fs::Metadata,
+) -> io::Result<()> {
     if !metadata.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1160,20 +1159,20 @@ fn copy_regular_file_new(src: &Path, dst: &Path, metadata: &fs::Metadata) -> io:
             "copy source changed before it could be opened",
         ));
     }
-    let mut destination = fs::File::create_new(dst)?;
+    let mut destination = destination.create_file(name)?;
     // Write through the same handle that claimed the destination name.
     io::copy(&mut source, &mut destination)?;
     destination.set_permissions(metadata.permissions())
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+fn copy_dir_recursive(src: &Path, destination: &Directory) -> io::Result<()> {
     let mut visited = HashSet::new();
-    copy_dir_recursive_impl(src, dst, &mut visited, 0)
+    copy_dir_recursive_impl(src, destination, &mut visited, 0)
 }
 
 fn copy_dir_recursive_impl(
     src: &Path,
-    dst: &Path,
+    destination: &Directory,
     visited: &mut HashSet<PathBuf>,
     depth: usize,
 ) -> io::Result<()> {
@@ -1193,17 +1192,17 @@ fn copy_dir_recursive_impl(
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
+        let name = entry.file_name();
 
         // Handle symlinks specially
-        let meta = entry.metadata()?;
+        let meta = src_path.symlink_metadata()?;
         if meta.is_symlink() {
-            copy_symlink(&src_path, &dst_path)?;
+            copy_symlink_into(&src_path, destination, &name)?;
         } else if meta.is_dir() {
-            fs::create_dir(&dst_path)?;
-            copy_dir_recursive_impl(&src_path, &dst_path, visited, depth + 1)?;
+            let child = destination.create_dir(&name)?;
+            copy_dir_recursive_impl(&src_path, &child, visited, depth + 1)?;
         } else {
-            copy_regular_file_new(&src_path, &dst_path, &meta)?;
+            copy_regular_file_new(&src_path, destination, &name, &meta)?;
         }
     }
     Ok(())
@@ -1356,6 +1355,32 @@ mod tests {
         apply_operations(&ops).unwrap();
         assert!(nested_path.exists());
         assert!(nested_path.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_destination_handle_cannot_be_retargeted() {
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().unwrap();
+        let reviewed_parent = temp.path().join("reviewed");
+        let retained_parent = temp.path().join("retained");
+        let redirected_parent = temp.path().join("redirected");
+        fs::create_dir(&reviewed_parent).unwrap();
+        fs::create_dir(&redirected_parent).unwrap();
+
+        let destination = Destination::resolve(&reviewed_parent.join("entry")).unwrap();
+        fs::rename(&reviewed_parent, &retained_parent).unwrap();
+        symlink(&redirected_parent, &reviewed_parent).unwrap();
+
+        destination
+            .create_file()
+            .unwrap()
+            .write_all(b"anchored")
+            .unwrap();
+        assert_eq!(fs::read(retained_parent.join("entry")).unwrap(), b"anchored");
+        assert!(!redirected_parent.join("entry").exists());
     }
 
     #[test]
