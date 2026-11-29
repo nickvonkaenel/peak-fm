@@ -315,7 +315,8 @@ directory. Content grep requires `rg`.
 Audio mode recursively scans the current directory, skips hidden entries, and
 does not apply Git ignore rules. Starting it at a very broad directory can
 therefore produce a large scan. A hashed SQLite index is stored per canonical
-audio scan root.
+audio scan root. In audio search or browse mode, press `Shift+L` to toggle
+looping for the playing sound. Controls shows whether looping is on or off.
 
 ## Shell commands
 
@@ -384,6 +385,7 @@ Settings use a `key=value` file:
 | `sort_option` | `name` | Default sort order |
 | `git_auto_push` | `false` | Push automatically after a commit |
 | `audio_autoplay` | `true` | Start playback when an audio file is selected |
+| `audio_loop` | `false` | Repeat the playing sound in the audio browser |
 | `audio_normalize` | `false` | Normalize audio waveform playback gain |
 | `audio_skip_silence` | `false` | Skip detected silence during playback |
 | `audio_volume` | `1.0` | Linear volume, clamped from `0.0` to `4.0` (+12 dB) |

@@ -28,6 +28,7 @@ pub struct Config {
     pub git_auto_push: bool,
     // Audio mode settings
     pub audio_autoplay: bool,
+    pub audio_loop: bool,
     pub audio_normalize: bool,
     pub audio_skip_silence: bool,
     pub audio_volume: f32,
@@ -92,6 +93,7 @@ impl Default for Config {
             dir_sort_cache: HashMap::new(),
             git_auto_push: false,
             audio_autoplay: true,
+            audio_loop: false,
             audio_normalize: false,
             audio_skip_silence: false,
             audio_volume: 1.0,
@@ -280,6 +282,10 @@ impl Config {
                 if let Some(v) = parse_bool(value, "audio_autoplay", &mut warnings) {
                     config.audio_autoplay = v;
                 }
+            } else if let Some(value) = line.strip_prefix("audio_loop=") {
+                if let Some(v) = parse_bool(value, "audio_loop", &mut warnings) {
+                    config.audio_loop = v;
+                }
             } else if let Some(value) = line.strip_prefix("audio_normalize=") {
                 if let Some(v) = parse_bool(value, "audio_normalize", &mut warnings) {
                     config.audio_normalize = v;
@@ -329,7 +335,7 @@ impl Config {
     /// Render the config to its on-disk text form.
     fn serialize(&self) -> String {
         let mut contents = format!(
-            "version={}\nshow_hidden={}\nwrap_preview={}\nline_numbers={}\nshow_icons={}\ncolored_icons={}\ntheme_icons={}\ntheme={}\nsearch_navigate_on_open={}\nsort_option={}\ngit_auto_push={}\naudio_autoplay={}\naudio_normalize={}\naudio_skip_silence={}\naudio_volume={}\naudio_analyzer_gradient={}\n",
+            "version={}\nshow_hidden={}\nwrap_preview={}\nline_numbers={}\nshow_icons={}\ncolored_icons={}\ntheme_icons={}\ntheme={}\nsearch_navigate_on_open={}\nsort_option={}\ngit_auto_push={}\naudio_autoplay={}\naudio_loop={}\naudio_normalize={}\naudio_skip_silence={}\naudio_volume={}\naudio_analyzer_gradient={}\n",
             CONFIG_VERSION,
             self.show_hidden,
             self.wrap_preview,
@@ -342,6 +348,7 @@ impl Config {
             sort_to_str(self.sort_option),
             self.git_auto_push,
             self.audio_autoplay,
+            self.audio_loop,
             self.audio_normalize,
             self.audio_skip_silence,
             self.audio_volume,
@@ -421,6 +428,7 @@ mod tests {
             theme: "gruvbox".to_string(),
             sort_option: SortOption::Size,
             audio_volume: 3.5,
+            audio_loop: true,
             ..Config::default()
         };
         cfg.dir_sort_cache
@@ -436,6 +444,7 @@ mod tests {
         assert_eq!(parsed.theme, "gruvbox");
         assert_eq!(parsed.sort_option, SortOption::Size);
         assert_eq!(parsed.audio_volume, 3.5);
+        assert!(parsed.audio_loop);
         assert_eq!(
             parsed.dir_sort_cache.get(&PathBuf::from("/tmp/x")),
             Some(&SortOption::DateModified)

@@ -309,6 +309,15 @@ pub(super) fn handle_audio(app: &mut App, key: KeyEvent) -> io::Result<()> {
         }
 
         // Toggles
+        (KeyCode::Char('L'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
+            if let Some(state) = &mut app.audio_state {
+                state.toggle_loop();
+                app.audio_loop = state.looping;
+                let mut config = crate::config::Config::load();
+                config.audio_loop = state.looping;
+                config.save();
+            }
+        }
         (KeyCode::Char('A'), KeyModifiers::SHIFT) => {
             audio_cmd!(app, toggle_autoplay);
             // Sync to app and save config
@@ -377,7 +386,19 @@ pub(super) fn handle_audio(app: &mut App, key: KeyEvent) -> io::Result<()> {
                 && !mods.contains(KeyModifiers::ALT)
                 && !matches!(
                     c,
-                    'A' | 'N' | 'R' | 'P' | 'V' | 'T' | 'B' | 'K' | 'J' | '[' | ']' | '{' | '}'
+                    'A' | 'L'
+                        | 'N'
+                        | 'R'
+                        | 'P'
+                        | 'V'
+                        | 'T'
+                        | 'B'
+                        | 'K'
+                        | 'J'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
                 ) =>
         {
             if let Some(state) = &mut app.audio_state {

@@ -1,12 +1,13 @@
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sample, Sink, Source};
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Seek};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::tapped_source::TappedSource;
 use super::worker::LatestWorker;
@@ -194,39 +195,142 @@ where
 
 type FileDecoder = Decoder<BufReader<File>>;
 
-fn open_decoder(path: &std::path::Path) -> Result<FileDecoder, String> {
-    let file = File::open(path).map_err(|e| format!("Failed to open audio file: {e}"))?;
-    Decoder::new(BufReader::new(file)).map_err(|e| format!("Failed to decode audio file: {e}"))
+// Keep a handle to the original file so every pass can start a fresh decoder. A rename during playback must not change which sound repeats.
+struct OpenSound {
+    file: File,
+    decoder: FileDecoder,
+}
+
+impl OpenSound {
+    fn open(path: &std::path::Path) -> Result<Self, String> {
+        let mut file = File::open(path).map_err(|e| format!("Failed to open audio file: {e}"))?;
+        let decoder = Self::decoder_from_start(&mut file)?;
+        Ok(Self { file, decoder })
+    }
+
+    fn decoder_from_start(file: &mut File) -> Result<FileDecoder, String> {
+        file.rewind().map_err(|e| e.to_string())?;
+        let reader = BufReader::new(file.try_clone().map_err(|e| e.to_string())?);
+        Decoder::new(reader).map_err(|e| format!("Failed to decode audio file: {e}"))
+    }
 }
 
 fn prepare_seek(
     (path, position): (PathBuf, Duration),
     cancelled: &dyn Fn() -> bool,
-) -> Result<FileDecoder, String> {
-    let mut decoder = open_decoder(&path)?;
+) -> Result<OpenSound, String> {
+    let mut sound = OpenSound::open(&path)?;
     if position.is_zero() {
-        return Ok(decoder);
+        return Ok(sound);
     }
-    match decoder.try_seek(position) {
-        Ok(()) => return Ok(decoder),
-        Err(err) if !err.source_intact() => decoder = open_decoder(&path)?,
+    match sound.decoder.try_seek(position) {
+        Ok(()) => return Ok(sound),
+        Err(err) if !err.source_intact() => {
+            sound.decoder = OpenSound::decoder_from_start(&mut sound.file)?
+        }
         Err(_) => {}
     }
     // Fall back to decoding for formats without native seeks. Check for a
     // replacement request between chunks even during long-distance seeks.
-    let frames = (position.as_nanos() * decoder.sample_rate() as u128) / 1_000_000_000;
-    let mut remaining = frames * decoder.channels() as u128;
+    let frames = (position.as_nanos() * sound.decoder.sample_rate() as u128) / 1_000_000_000;
+    let mut remaining = frames * sound.decoder.channels() as u128;
     while remaining > 0 {
         if cancelled() {
             return Err("Seek cancelled".into());
         }
         let chunk = remaining.min(4096) as usize;
-        if decoder.nth(chunk - 1).is_none() {
+        if sound.decoder.nth(chunk - 1).is_none() {
             break;
         }
         remaining -= chunk as u128;
     }
-    Ok(decoder)
+    Ok(sound)
+}
+
+#[derive(Default)]
+struct PlaybackProgress {
+    position_us: AtomicU64,
+    loop_error: Mutex<Option<String>>,
+}
+
+/// Stream the next pass in the same sink, before pitch conversion and analysis.
+struct PlaybackSource {
+    file: File,
+    decoder: rodio::source::TrackPosition<FileDecoder>,
+    looping: Arc<AtomicBool>,
+    offset: Duration,
+    progress: Arc<PlaybackProgress>,
+    finished: bool,
+}
+
+impl PlaybackSource {
+    fn new(sound: OpenSound, looping: Arc<AtomicBool>, offset: Duration) -> Self {
+        Self {
+            file: sound.file,
+            decoder: sound.decoder.track_position(),
+            looping,
+            offset,
+            progress: Arc::new(PlaybackProgress {
+                position_us: AtomicU64::new(offset.as_micros() as u64),
+                ..Default::default()
+            }),
+            finished: false,
+        }
+    }
+
+    fn publish_position(&self) {
+        let position = self.offset + self.decoder.get_pos();
+        self.progress
+            .position_us
+            .store(position.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    fn restart(&mut self) -> Result<Option<i16>, String> {
+        // Recreate codec state as well as rewinding the file. Some container
+        // decoders cannot seek after EOF or retain samples from the last pass.
+        self.decoder = OpenSound::decoder_from_start(&mut self.file)?.track_position();
+        self.offset = Duration::ZERO;
+        self.publish_position();
+        Ok(self.decoder.next())
+    }
+}
+
+impl Iterator for PlaybackSource {
+    type Item = i16;
+
+    fn next(&mut self) -> Option<i16> {
+        if self.finished {
+            return None;
+        }
+        if let Some(sample) = self.decoder.next() {
+            return Some(sample);
+        }
+        self.publish_position();
+        if self.looping.load(Ordering::Relaxed) {
+            match self.restart() {
+                Ok(Some(first)) => return Some(first),
+                Ok(None) => (),
+                Err(err) => *self.progress.loop_error.lock() = Some(err),
+            }
+        }
+        self.finished = true;
+        None
+    }
+}
+
+impl Source for PlaybackSource {
+    fn current_frame_len(&self) -> Option<usize> {
+        self.decoder.current_frame_len().filter(|&len| len != 0)
+    }
+    fn channels(&self) -> u16 {
+        self.decoder.channels()
+    }
+    fn sample_rate(&self) -> u32 {
+        self.decoder.sample_rate()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -236,7 +340,7 @@ struct PendingSeek {
 }
 
 pub struct AudioPlayer {
-    seeks: LatestWorker<(PathBuf, Duration), Result<FileDecoder, String>>,
+    seeks: LatestWorker<(PathBuf, Duration), Result<OpenSound, String>>,
     pending_seek: Mutex<Option<PendingSeek>>,
     _stream: OutputStream,
     stream_handle: OutputStreamHandle,
@@ -244,8 +348,8 @@ pub struct AudioPlayer {
     current_file: Arc<Mutex<Option<PathBuf>>>,
     volume: Arc<Mutex<f32>>,
     pitch: Arc<Mutex<f32>>,
-    play_start_time: Arc<Mutex<Option<Instant>>>,
-    paused_position: Arc<Mutex<Duration>>,
+    looping: Arc<AtomicBool>,
+    progress: Mutex<Arc<PlaybackProgress>>,
     /// Total duration reported by the decoder for the current file, if known.
     duration: Mutex<Option<Duration>>,
     analyzer_sender: Option<SyncSender<(Vec<f32>, u16, u32)>>,
@@ -264,8 +368,8 @@ impl AudioPlayer {
             current_file: Arc::new(Mutex::new(None)),
             volume: Arc::new(Mutex::new(1.0)),
             pitch: Arc::new(Mutex::new(1.0)),
-            play_start_time: Arc::new(Mutex::new(None)),
-            paused_position: Arc::new(Mutex::new(Duration::from_secs(0))),
+            looping: Arc::new(AtomicBool::new(false)),
+            progress: Mutex::default(),
             duration: Mutex::new(None),
             analyzer_sender: None,
         })
@@ -282,8 +386,8 @@ impl AudioPlayer {
     }
 
     pub fn play(&self, path: PathBuf) -> Result<(), String> {
-        let decoded = open_decoder(&path)?;
-        let total_duration = decoded.total_duration();
+        let decoded = OpenSound::open(&path)?;
+        let total_duration = decoded.decoder.total_duration();
         self.replace_source(decoded, Duration::ZERO, false)?;
         self.seeks.replace(None);
         *self.pending_seek.lock() = None;
@@ -294,14 +398,18 @@ impl AudioPlayer {
 
     fn replace_source(
         &self,
-        decoded: FileDecoder,
+        decoded: OpenSound,
         position: Duration,
         paused: bool,
     ) -> Result<(), String> {
         let volume = *self.volume.lock();
         let pitch = *self.pitch.lock();
-        let channels = decoded.channels();
-        let converted = decoded.convert_samples::<f32>();
+        let source = PlaybackSource::new(decoded, self.looping.clone(), position);
+        let progress = source.progress.clone();
+        let channels = source.channels();
+        let converted = source
+            .periodic_access(Duration::from_millis(4), |s| s.publish_position())
+            .convert_samples::<f32>();
 
         // Create new sink - suppress stderr from rodio/cpal when device is unavailable
         let sink = suppress_stderr(|| Sink::try_new(&self.stream_handle))
@@ -340,8 +448,7 @@ impl AudioPlayer {
         }
         sink.append(source);
         *self.current_sink.lock() = Some(sink);
-        *self.play_start_time.lock() = (!paused).then(Instant::now);
-        *self.paused_position.lock() = position;
+        *self.progress.lock() = progress;
 
         Ok(())
     }
@@ -351,16 +458,6 @@ impl AudioPlayer {
             pending.paused = true;
         }
         if let Some(sink) = self.current_sink.lock().as_ref() {
-            // Save current position when pausing (convert real time to content time)
-            if let Some(start_time) = *self.play_start_time.lock() {
-                let elapsed = start_time.elapsed();
-                let pitch = *self.pitch.lock();
-                let current_paused = *self.paused_position.lock();
-                // Convert real time to content time: content_time = real_time * pitch
-                let content_elapsed = Duration::from_secs_f32(elapsed.as_secs_f32() * pitch);
-                *self.paused_position.lock() = current_paused + content_elapsed;
-            }
-            *self.play_start_time.lock() = None;
             sink.pause();
         }
     }
@@ -371,8 +468,6 @@ impl AudioPlayer {
             return;
         }
         if let Some(sink) = self.current_sink.lock().as_ref() {
-            // Restart timer when resuming
-            *self.play_start_time.lock() = Some(Instant::now());
             sink.play();
         }
     }
@@ -395,8 +490,7 @@ impl AudioPlayer {
         drop(sink_lock);
 
         *self.current_file.lock() = None;
-        *self.play_start_time.lock() = None;
-        *self.paused_position.lock() = Duration::from_secs(0);
+        *self.progress.lock() = Arc::default();
         *self.duration.lock() = None;
     }
 
@@ -461,40 +555,15 @@ impl AudioPlayer {
         if let Some(pending) = *self.pending_seek.lock() {
             return pending.position;
         }
-        // Check if the sink is empty (file finished)
-        let sink_lock = self.current_sink.lock();
-        let is_empty = sink_lock.as_ref().map(|sink| sink.empty()).unwrap_or(true);
-        drop(sink_lock);
+        Duration::from_micros(self.progress.lock().position_us.load(Ordering::Relaxed))
+    }
 
-        // If sink is empty, reset the timer
-        if is_empty {
-            if self.play_start_time.lock().is_some() {
-                // File just finished, save the final position
-                let paused_pos = *self.paused_position.lock();
-                if let Some(start_time) = self.play_start_time.lock().take() {
-                    let elapsed = start_time.elapsed();
-                    let pitch = *self.pitch.lock();
-                    // Convert real time to content time
-                    let content_elapsed = Duration::from_secs_f32(elapsed.as_secs_f32() * pitch);
-                    *self.paused_position.lock() = paused_pos + content_elapsed;
-                }
-            }
-            return *self.paused_position.lock();
-        }
+    pub fn take_loop_error(&self) -> Option<String> {
+        self.progress.lock().loop_error.lock().take()
+    }
 
-        let paused_pos = *self.paused_position.lock();
-
-        if let Some(start_time) = *self.play_start_time.lock() {
-            // Currently playing - calculate content position
-            // Content position = paused_pos + (real_time_elapsed * pitch)
-            let elapsed = start_time.elapsed();
-            let pitch = *self.pitch.lock();
-            let content_elapsed = Duration::from_secs_f32(elapsed.as_secs_f32() * pitch);
-            paused_pos + content_elapsed
-        } else {
-            // Paused or stopped - return the paused position (content time)
-            paused_pos
-        }
+    pub fn set_looping(&self, enabled: bool) {
+        self.looping.store(enabled, Ordering::Relaxed);
     }
 
     pub fn seek(&self, position: Duration) {
@@ -549,13 +618,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn enabling_loop_after_a_seek_repeats_the_whole_sound_until_disabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("loop.wav");
+        let samples = crate::core::audio::write_test_wave(&path);
+        let offset = Duration::from_millis(200);
+        let sound = prepare_seek((path, offset), &|| false).unwrap();
+        let looping = Arc::new(AtomicBool::new(false));
+        let mut source = PlaybackSource::new(sound, looping.clone(), offset);
+        let remaining = &samples[1600 * 2..];
+        assert!(source
+            .by_ref()
+            .take(remaining.len())
+            .eq(remaining.iter().copied()));
+        looping.store(true, Ordering::Relaxed);
+        assert!(source
+            .by_ref()
+            .take(samples.len())
+            .eq(samples.iter().copied()));
+        assert_eq!(source.next(), Some(samples[0]));
+        source.publish_position();
+        assert!(source.progress.position_us.load(Ordering::Relaxed) < 100);
+        looping.store(false, Ordering::Relaxed);
+        assert!(source.by_ref().eq(samples[1..].iter().copied()));
+        looping.store(true, Ordering::Relaxed);
+        assert_eq!(source.next(), None);
+    }
+
+    #[test]
+    fn looping_an_empty_wav_reaches_eof() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("empty.wav");
+        crate::core::audio::write_test_wave(&path);
+        let mut header = std::fs::read(&path).unwrap();
+        header.truncate(44);
+        header[4..8].copy_from_slice(&36_u32.to_le_bytes());
+        header[40..44].copy_from_slice(&0_u32.to_le_bytes());
+        std::fs::write(&path, header).unwrap();
+        let sound = OpenSound::open(&path).unwrap();
+        let mut source =
+            PlaybackSource::new(sound, Arc::new(AtomicBool::new(true)), Duration::ZERO);
+        assert_eq!(source.next(), None);
+        assert!(source.finished);
+    }
+
+    #[test]
     fn seek_preparation_positions_decoder_on_stereo_frame_boundary() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("seek.wav");
         let samples = crate::core::audio::write_test_wave(&path);
         let mut decoder = prepare_seek((path, Duration::from_millis(200)), &|| false).unwrap();
         let sample = 1600 * 2;
-        assert_eq!(decoder.next(), Some(samples[sample]));
-        assert_eq!(decoder.next(), Some(samples[sample + 1]));
+        assert_eq!(decoder.decoder.next(), Some(samples[sample]));
+        assert_eq!(decoder.decoder.next(), Some(samples[sample + 1]));
     }
 }

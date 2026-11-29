@@ -115,6 +115,7 @@ pub struct AudioModeState {
     pub displayed_position: Duration,
     pub selected_metadata: Option<Metadata>, // Metadata for selected file (not necessarily playing)
     pub autoplay: bool,
+    pub looping: bool,
     autoplay_due: Option<Instant>,
     pub show_waveform: bool,
     pub show_info: bool,
@@ -159,12 +160,16 @@ impl AudioModeState {
     pub fn new(
         scan_root: PathBuf,
         autoplay: bool,
+        looping: bool,
         normalize: bool,
         skip_silence: bool,
         volume: f32,
         analyzer_gradient: bool,
     ) -> Self {
         let player = AudioPlayer::new();
+        if let Some(player) = &player {
+            player.set_looping(looping);
+        }
 
         // Convert linear amplitude to dB: dB = 20 * log10(amplitude)
         let volume_db = if volume > 0.0 {
@@ -190,6 +195,7 @@ impl AudioModeState {
             displayed_position: Duration::ZERO,
             selected_metadata: None,
             autoplay,
+            looping,
             autoplay_due: None,
             show_waveform: true,
             show_info: true,
@@ -448,6 +454,8 @@ impl AudioModeState {
         if let Some(player) = &self.player {
             if let Err(err) = player.poll_seek() {
                 self.set_status(format!("Seek failed: {err}"));
+            } else if let Some(err) = player.take_loop_error() {
+                self.set_status(format!("Loop stopped: {err}"));
             }
         }
         if self.autoplay_due.is_some_and(|due| Instant::now() >= due) {
@@ -1056,6 +1064,14 @@ impl AudioModeState {
         self.last_silence_check = Some(Instant::now());
     }
 
+    pub fn toggle_loop(&mut self) {
+        self.looping = !self.looping;
+        if let Some(player) = &self.player {
+            player.set_looping(self.looping);
+        }
+        self.set_status(if self.looping { "Loop on" } else { "Loop off" }.into());
+    }
+
     /// Toggle autoplay mode
     pub fn toggle_autoplay(&mut self) {
         self.autoplay = !self.autoplay;
@@ -1528,7 +1544,7 @@ mod browser_tests {
 
     #[test]
     fn search_restarts_and_includes_later_scan_results() {
-        let mut state = AudioModeState::new(PathBuf::new(), false, false, false, 1.0, false);
+        let mut state = AudioModeState::new(PathBuf::new(), false, false, false, false, 1.0, false);
         let (tx, rx) = channel();
         state.scan_receiver = Some(rx);
         state.db_loaded = true;
@@ -1575,8 +1591,15 @@ mod browser_tests {
         ] {
             crate::core::audio::write_test_wave(&root.path().join(name));
         }
-        let mut state =
-            AudioModeState::new(root.path().to_owned(), false, false, false, 1.0, false);
+        let mut state = AudioModeState::new(
+            root.path().to_owned(),
+            false,
+            false,
+            false,
+            false,
+            1.0,
+            false,
+        );
         state.start_scan();
         state.search_push_char('h');
         let first = root.path().join("1-hit.wav");
@@ -1648,7 +1671,7 @@ mod browser_tests {
 
     #[test]
     fn finishing_a_scan_keeps_browse_position_and_shuffled_results() {
-        let mut state = AudioModeState::new(PathBuf::new(), false, false, false, 1.0, false);
+        let mut state = AudioModeState::new(PathBuf::new(), false, false, false, false, 1.0, false);
         let (tx, rx) = channel();
         state.scan_receiver = Some(rx);
         let send = |name: &str| {

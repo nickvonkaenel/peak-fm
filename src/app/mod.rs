@@ -110,8 +110,9 @@ pub struct App {
     pub audio_player: Option<AudioPlayer>,
     pub audio_auto_play: bool, // Auto-play mode: continue playing when switching audio files (audio browser mode)
     pub audio_normalize: bool, // Normalize waveform amplitude
+    pub audio_loop: bool,
     pub audio_skip_silence: bool, // Auto-skip silence during playback
-    pub audio_volume: f32,     // Audio volume (0.0 to 4.0 linear, i.e. up to +12 dB, default 1.0)
+    pub audio_volume: f32, // Audio volume (0.0 to 4.0 linear, i.e. up to +12 dB, default 1.0)
     pub audio_analyzer_gradient: bool, // Analyzer gradient mode (colorful vs single color)
     pub audio_state: Option<audio::AudioModeState>, // Audio browser mode state
     pub normal_mode_autoplay: bool, // Auto-play audio in normal mode (not persistent, defaults to false)
@@ -309,6 +310,7 @@ impl App {
             // This keeps startup and state-only tests out of native backends.
             audio_player: None,
             audio_auto_play,
+            audio_loop: config.audio_loop,
             audio_normalize,
             audio_skip_silence,
             audio_volume,
@@ -2161,6 +2163,7 @@ impl App {
         let mut state = audio::AudioModeState::new(
             scan_root,
             self.audio_auto_play,
+            self.audio_loop,
             self.audio_normalize,
             self.audio_skip_silence,
             self.audio_volume,

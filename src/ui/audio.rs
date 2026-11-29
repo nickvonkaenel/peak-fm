@@ -11,6 +11,8 @@ use ratatui::{
 use crate::app::audio::AudioModeState;
 use crate::app::App;
 
+const CONTROLS_HEIGHT: u16 = 20;
+
 /// Sanitize text by removing control characters and other unrenderable characters
 fn sanitize_text(text: &str) -> String {
     text.chars()
@@ -192,10 +194,8 @@ pub(super) fn render_audio_mode(frame: &mut Frame, area: Rect, app: &mut App) {
     let (list_area, info_area_opt) = if show_info {
         if use_stacked_layout {
             // STACKED: Vertical split - list on top, info below
-            // Calculate exact height needed for info section (always 25 rows)
             let metadata_height: u16 = 5;
-            let controls_height: u16 = 20;
-            let info_height = metadata_height + controls_height;
+            let info_height = metadata_height + CONTROLS_HEIGHT;
 
             let chunks = Layout::vertical([
                 Constraint::Min(5),              // File list (gets remaining space)
@@ -526,6 +526,7 @@ fn shortcut<'a>(key: &'a str, label: &'a str) -> Line<'a> {
 fn render_controls_section(frame: &mut Frame, _app: &App, state: &AudioModeState, area: Rect) {
     let controls_block = Block::default()
         .title(" Controls ")
+        .title_bottom(" ^c Exit ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan));
 
@@ -545,11 +546,17 @@ fn render_controls_section(frame: &mut Frame, _app: &App, state: &AudioModeState
     };
     let skip_silence_status = if state.skip_silence { "ON" } else { "OFF" };
 
+    let loop_label = if state.looping {
+        "Loop (ON)"
+    } else {
+        "Loop (OFF)"
+    };
     let controls_lines: Vec<Line> = if state.browse_mode {
         vec![
             shortcut("Enter", "Play"),
             shortcut("Space", "Play/Pause"),
             shortcut("s", "Stop"),
+            shortcut("L", loop_label),
             shortcut("j/k", "Up/Down"),
             shortcut("d/u", "Half Page Down/Up"),
             shortcut("h/l", "Prev/Next Region"),
@@ -573,13 +580,13 @@ fn render_controls_section(frame: &mut Frame, _app: &App, state: &AudioModeState
                 Span::styled("S        ", Style::default().fg(Color::Blue)),
                 Span::raw(format!("Skip Silence ({})", skip_silence_status)),
             ]),
-            shortcut("^c", "Exit"),
         ]
     } else {
         vec![
             shortcut("Enter", "Play + Browse mode"),
             shortcut("^p", "Play/Pause"),
             shortcut("^s", "Stop"),
+            shortcut("L", loop_label),
             shortcut("^j/^k", "Up/Down"),
             shortcut("^d/^u", "Half Page Down/Up"),
             shortcut("^h/^l", "Prev/Next Region"),
@@ -603,7 +610,6 @@ fn render_controls_section(frame: &mut Frame, _app: &App, state: &AudioModeState
                 Span::styled("S        ", Style::default().fg(Color::Blue)),
                 Span::raw(format!("Skip Silence ({})", skip_silence_status)),
             ]),
-            shortcut("^c", "Exit"),
         ]
     };
 
@@ -615,12 +621,11 @@ fn render_controls_section(frame: &mut Frame, _app: &App, state: &AudioModeState
 fn render_info_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     if let Some(state) = &app.audio_state {
         let available_height = area.height;
-        let controls_height: u16 = 20;
         let metadata_height: u16 = 5;
         let min_top_height: u16 = 8;
 
         // Prioritize file/description sections - hide controls first, then metadata
-        let show_controls = available_height >= min_top_height + metadata_height + controls_height;
+        let show_controls = available_height >= min_top_height + metadata_height + CONTROLS_HEIGHT;
         let show_metadata = available_height >= min_top_height + metadata_height;
 
         // Build layout constraints based on what we're showing
@@ -628,7 +633,7 @@ fn render_info_sidebar(frame: &mut Frame, app: &App, area: Rect) {
             vec![
                 Constraint::Min(min_top_height),
                 Constraint::Length(metadata_height),
-                Constraint::Length(controls_height),
+                Constraint::Length(CONTROLS_HEIGHT),
             ]
         } else if show_metadata {
             vec![
@@ -664,10 +669,8 @@ fn render_info_sidebar(frame: &mut Frame, app: &App, area: Rect) {
 /// Render info panel in stacked layout (two columns side-by-side)
 fn render_info_stacked(frame: &mut Frame, app: &App, area: Rect) {
     if let Some(state) = &app.audio_state {
-        // Calculate section heights (total 25 rows)
         let metadata_height: u16 = 5;
-        let controls_height: u16 = 20;
-        let show_controls = area.height >= metadata_height + controls_height;
+        let show_controls = area.height >= metadata_height + CONTROLS_HEIGHT;
 
         // Split horizontally into two columns (50/50) using full available height
         let columns = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
@@ -684,7 +687,7 @@ fn render_info_stacked(frame: &mut Frame, app: &App, area: Rect) {
         // RIGHT COLUMN: Metadata + Controls
         let right_chunks = Layout::vertical([
             Constraint::Length(metadata_height),
-            Constraint::Length(controls_height),
+            Constraint::Length(CONTROLS_HEIGHT),
         ])
         .split(columns[1]);
 
