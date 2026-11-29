@@ -147,6 +147,71 @@ fn shell_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\\\""))
 }
 
+#[cfg(windows)]
+fn windows_shell_path(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const VERBATIM_PREFIX: &[u16] = &[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    const VERBATIM_UNC_PREFIX: &[u16] = &[
+        b'\\' as u16,
+        b'\\' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+
+    let encoded: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if encoded.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains an embedded NUL",
+        ));
+    }
+
+    // Rust canonicalization uses verbatim paths on Windows, while the shell
+    // association API expects ordinary drive or UNC syntax.
+    let mut shell_path = if let Some(remainder) = encoded.strip_prefix(VERBATIM_UNC_PREFIX) {
+        let mut normalized = vec![b'\\' as u16, b'\\' as u16];
+        normalized.extend_from_slice(remainder);
+        normalized
+    } else if let Some(remainder) = encoded.strip_prefix(VERBATIM_PREFIX) {
+        remainder.to_vec()
+    } else {
+        encoded
+    };
+    shell_path.push(0);
+    Ok(shell_path)
+}
+
+#[cfg(windows)]
+fn open_with_system_default(path: &Path) -> io::Result<bool> {
+    use windows::{
+        core::PCWSTR,
+        Win32::{
+            Foundation::HWND,
+            UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+        },
+    };
+
+    let path = windows_shell_path(path)?;
+    // SAFETY: `path` remains live and NUL-terminated for the call. The other
+    // optional strings are null, so no command text or parameters are parsed.
+    let result = unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR::null(),
+            PCWSTR(path.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    Ok(result.0 as usize > 32)
+}
+
 /// Expand the `%f`/`%d`/`%n`/`%%` placeholders in a `!` command template.
 /// `%f` = target file paths, `%n` = their base names (both shell-quoted and
 /// space-joined), `%d` = the directory, `%%` = a literal `%`. An unknown `%x`
@@ -696,22 +761,19 @@ impl App {
                 .arg(path)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .status();
+                .status()
+                .map(|status| status.success());
 
             #[cfg(target_os = "linux")]
             let result = Command::new("xdg-open")
                 .arg(path)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .status();
+                .status()
+                .map(|status| status.success());
 
             #[cfg(target_os = "windows")]
-            let result = Command::new("cmd")
-                .args(["/C", "start", ""])
-                .arg(path)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            let result = open_with_system_default(path);
 
             // In pick mode, quit after opening
             if self.pick_mode {
@@ -720,8 +782,8 @@ impl App {
             }
 
             match result {
-                Ok(exit_status) => {
-                    if exit_status.success() {
+                Ok(opened) => {
+                    if opened {
                         self.set_status(format!("Opened: {}", filename));
                     } else {
                         self.set_status(format!("No handler for: {}", filename));
