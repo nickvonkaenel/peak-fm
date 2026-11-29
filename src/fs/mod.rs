@@ -1,3 +1,4 @@
+mod destination;
 pub mod scan;
 pub mod sync;
 pub mod volumes;

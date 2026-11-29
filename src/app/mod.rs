@@ -792,7 +792,14 @@ impl App {
     }
 
     pub fn navigate_to(&mut self, path: PathBuf) -> io::Result<()> {
-        if !path.is_dir() || path == self.cwd {
+        if !path.is_dir() {
+            return Ok(());
+        }
+        // Keep operation destinations rooted at the directory object the user
+        // entered, rather than at a mutable link used to reach it. Publication
+        // still resolves each canonical component through retained handles.
+        let path = path.canonicalize()?;
+        if path == self.cwd {
             return Ok(());
         }
 
