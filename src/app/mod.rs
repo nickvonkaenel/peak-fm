@@ -1151,11 +1151,7 @@ impl App {
             }
             if let Some(destination) = op.destination() {
                 let destination: PathBuf = destination.components().collect();
-                if let Some(identity) = destination
-                    .symlink_metadata()
-                    .ok()
-                    .and_then(|metadata| FileIdentity::from_metadata(&metadata))
-                {
+                if let Some(identity) = FileIdentity::of_path(&destination) {
                     identities.insert(destination, identity);
                 }
             }

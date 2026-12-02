@@ -259,14 +259,32 @@ fn rename_new(src: &Path, dst: &Path) -> io::Result<()> {
         core::PCWSTR,
         Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS},
     };
-    let wide = |path: &Path| {
-        path.as_os_str()
-            .encode_wide()
+    // Raw Win32 calls, unlike std::fs, do not lift MAX_PATH themselves; pass
+    // normalized verbatim paths so long names (e.g. in the trash) still work.
+    let wide = |path: &Path| -> io::Result<Vec<u16>> {
+        let absolute = std::path::absolute(path)?;
+        let raw: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+        let starts = |prefix: &str| {
+            raw.iter()
+                .copied()
+                .take(prefix.len())
+                .eq(prefix.encode_utf16())
+        };
+        let (prefix, rest) = if starts(r"\\?\") {
+            ("", &raw[..])
+        } else if starts(r"\\") {
+            (r"\\?\UNC\", &raw[2..])
+        } else {
+            (r"\\?\", &raw[..])
+        };
+        Ok(prefix
+            .encode_utf16()
+            .chain(rest.iter().copied())
             .chain(Some(0))
-            .collect::<Vec<_>>()
+            .collect())
     };
-    let src = wide(src);
-    let dst = wide(dst);
+    let src = wide(src)?;
+    let dst = wide(dst)?;
     // SAFETY: both pointers refer to live, terminated UTF-16 pathnames.
     unsafe {
         MoveFileExW(
@@ -320,7 +338,8 @@ fn move_path(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 fn move_across_devices(src: &Path, dst: &Path) -> io::Result<()> {
-    let identity = FileIdentity::from_metadata(&src.symlink_metadata()?);
+    src.symlink_metadata()?;
+    let identity = FileIdentity::of_path(src);
     let staged = stage_copy(src, dst)?;
     let staged_entry = staged.path().join("entry");
     retire_and_publish(
@@ -361,8 +380,8 @@ fn retire_and_publish(
     // Only this operation owns the staging directory. Moving the original here
     // reserves an intact rollback copy before any destination is published.
     fs::rename(src, &original)?;
-    let published = original.symlink_metadata().and_then(|metadata| {
-        if FileIdentity::from_metadata(&metadata) != identity {
+    let published = original.symlink_metadata().and_then(|_| {
+        if FileIdentity::of_path(&original) != identity {
             return Err(io::Error::other("source was replaced before the move"));
         }
         publish(&original)
@@ -1138,6 +1157,7 @@ fn copy_regular_file_new(src: &Path, dst: &Path, metadata: &fs::Metadata) -> io:
             "source is not a regular file",
         ));
     }
+    let expected = FileIdentity::of_path(src);
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -1153,9 +1173,7 @@ fn copy_regular_file_new(src: &Path, dst: &Path, metadata: &fs::Metadata) -> io:
     }
     let mut source = options.open(src)?;
     let opened = source.metadata()?;
-    if !opened.is_file()
-        || FileIdentity::from_metadata(&opened) != FileIdentity::from_metadata(metadata)
-    {
+    if !opened.is_file() || FileIdentity::of_file(&source) != expected {
         return Err(io::Error::other(
             "copy source changed before it could be opened",
         ));

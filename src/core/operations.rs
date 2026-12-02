@@ -9,13 +9,13 @@ use super::entry::FileIdentity;
 type SourceOrigins = HashMap<PathBuf, (Option<FileIdentity>, Option<BufferLine>)>;
 
 pub fn check_source(path: &std::path::Path, expected: Option<FileIdentity>) -> std::io::Result<()> {
-    let metadata = path.symlink_metadata().map_err(|error| {
+    path.symlink_metadata().map_err(|error| {
         std::io::Error::new(
             error.kind(),
             format!("Staged source {}: {error}", path.display()),
         )
     })?;
-    if expected.is_some() && FileIdentity::from_metadata(&metadata) != expected {
+    if expected.is_some() && FileIdentity::of_path(path) != expected {
         return Err(std::io::Error::other(format!(
             "Staged source was replaced: {}",
             path.display()
@@ -59,7 +59,7 @@ impl GlobalOperationStore {
                     .find(|line| dir.join(line.filename()) == *path);
                 let identity = line
                     .and_then(|line| line.id?.identity())
-                    .or_else(|| FileIdentity::from_metadata(&path.symlink_metadata().ok()?));
+                    .or_else(|| FileIdentity::of_path(path));
                 (identity, line.cloned())
             });
             origins.entry(path.clone()).or_insert(origin);

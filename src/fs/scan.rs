@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use ignore::{WalkBuilder, WalkState};
 
+use crate::core::entry::FileIdentity;
 use crate::core::search::SearchEntry;
 use crate::core::{Entry, EntryId, EntryKind};
 use crate::paths::{
@@ -37,6 +38,10 @@ fn get_mode(metadata: &fs::Metadata) -> Option<u32> {
 
 pub fn read_dir_filtered(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
+    // One batched query instead of a handle per entry; a failure only drops the
+    // fast path, entries then resolve their identity individually.
+    #[cfg(windows)]
+    let identities = crate::core::entry::dir_identities(path).unwrap_or_default();
 
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -65,8 +70,15 @@ pub fn read_dir_filtered(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry
             EntryKind::File
         };
 
+        #[cfg(windows)]
+        let identity = identities
+            .get(&filename)
+            .copied()
+            .or_else(|| FileIdentity::of_path(&path));
+        #[cfg(not(windows))]
+        let identity = FileIdentity::from_metadata(&metadata);
         entries.push(Entry {
-            id: EntryId::scanned(&metadata),
+            id: EntryId::scanned(identity),
             native_name: filename.to_str().is_none().then_some(filename),
             name,
             kind,
