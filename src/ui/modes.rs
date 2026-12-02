@@ -440,13 +440,8 @@ pub(super) fn render_grep_mode(frame: &mut Frame, area: Rect, app: &mut App) {
         .border_style(Style::default().fg(Color::Blue));
 
     if let Some(ref state) = app.grep_state {
-        // Compile regex once for all results (case-insensitive)
-        // Smart case: case insensitive unless query contains uppercase
-        let has_uppercase = state.query.chars().any(|c| c.is_uppercase());
-        let query_regex = regex::RegexBuilder::new(&state.query)
-            .case_insensitive(!has_uppercase)
-            .build()
-            .ok();
+        // Compile regex once for all results (smart case, like ripgrep)
+        let query_regex = state.query_regex();
         let items: Vec<ListItem> = state
             .visible_results()
             .into_iter()

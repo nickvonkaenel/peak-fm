@@ -236,7 +236,10 @@ impl GrepModeState {
             return;
         }
 
-        // Don't clear matches immediately - wait for first result to reduce flicker
+        // Don't clear matches immediately - wait for first result to reduce flicker.
+        // Drop stale lines the new query no longer matches so they don't linger
+        // until ripgrep reports back.
+        self.retain_query_matches();
         self.pending_clear = true;
 
         let (tx, rx) = mpsc::sync_channel(256);
@@ -256,6 +259,26 @@ impl GrepModeState {
                 let _ = tx.send(Err(error.to_string()));
             }
         });
+    }
+
+    /// Regex mirroring ripgrep's --smart-case: case insensitive unless the
+    /// query contains an uppercase letter. None if the query is not a valid regex.
+    pub fn query_regex(&self) -> Option<regex::Regex> {
+        let has_uppercase = self.query.chars().any(|c| c.is_uppercase());
+        regex::RegexBuilder::new(&self.query)
+            .case_insensitive(!has_uppercase)
+            .build()
+            .ok()
+    }
+
+    /// Keep only existing matches whose line still matches the current query
+    fn retain_query_matches(&mut self) {
+        match self.query_regex() {
+            Some(re) => self.matches.retain(|m| re.is_match(&m.line)),
+            None => self.matches.clear(),
+        }
+        self.selected = 0;
+        self.scroll_offset = 0;
     }
 
     /// Poll for new grep results
@@ -685,5 +708,52 @@ mod tests {
         result.unwrap();
         assert!(matches.is_empty());
         assert!(run("(").0.is_err());
+    }
+
+    fn grep_match(line: &str) -> GrepMatch {
+        GrepMatch {
+            path: PathBuf::from("a.rs"),
+            line_num: 1,
+            col_num: 1,
+            byte_offset: 0,
+            encoding: GrepEncoding::Utf8,
+            line: line.to_string(),
+        }
+    }
+
+    #[test]
+    fn narrowing_query_drops_stale_lines_immediately() {
+        let mut state = GrepModeState::with_results(
+            PathBuf::from("/proj"),
+            "foo".to_string(),
+            vec![
+                grep_match("foo bar"),
+                grep_match("food"),
+                grep_match("Foo baz"),
+            ],
+            2,
+            1,
+            false,
+        );
+        state.query.push_str(" b");
+        state.retain_query_matches();
+        let lines: Vec<_> = state.matches.iter().map(|m| m.line.as_str()).collect();
+        assert_eq!(lines, ["foo bar", "Foo baz"]);
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.scroll_offset, 0);
+    }
+
+    #[test]
+    fn invalid_regex_query_clears_stale_lines() {
+        let mut state = GrepModeState::with_results(
+            PathBuf::from("/proj"),
+            "foo(".to_string(),
+            vec![grep_match("foo(x)")],
+            0,
+            0,
+            false,
+        );
+        state.retain_query_matches();
+        assert!(state.matches.is_empty());
     }
 }

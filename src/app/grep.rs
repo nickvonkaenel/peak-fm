@@ -168,9 +168,9 @@ impl App {
     }
 
     pub fn grep_push_char(&mut self, c: char) {
-        let (searching, empty) = if let Some(ref mut state) = self.grep_state {
+        let searching = if let Some(ref mut state) = self.grep_state {
             state.push_char(c);
-            (state.searching, state.matches.is_empty())
+            state.searching
         } else {
             return;
         };
@@ -178,19 +178,13 @@ impl App {
         if searching {
             self.set_status("Searching...");
         }
-        if empty {
-            self.preview = Preview::None;
-        }
+        self.refresh_grep_preview();
     }
 
     pub fn grep_pop_char(&mut self) {
-        let (searching, query_short, empty) = if let Some(ref mut state) = self.grep_state {
+        let (searching, query_short) = if let Some(ref mut state) = self.grep_state {
             state.pop_char();
-            (
-                state.searching,
-                state.query.len() < 2,
-                state.matches.is_empty(),
-            )
+            (state.searching, state.query.len() < 2)
         } else {
             return;
         };
@@ -200,19 +194,13 @@ impl App {
         } else if query_short {
             self.status.clear();
         }
-        if empty {
-            self.preview = Preview::None;
-        }
+        self.refresh_grep_preview();
     }
 
     pub fn grep_delete_word(&mut self) {
-        let (searching, query_short, empty) = if let Some(ref mut state) = self.grep_state {
+        let (searching, query_short) = if let Some(ref mut state) = self.grep_state {
             state.delete_word();
-            (
-                state.searching,
-                state.query.len() < 2,
-                state.matches.is_empty(),
-            )
+            (state.searching, state.query.len() < 2)
         } else {
             return;
         };
@@ -222,9 +210,7 @@ impl App {
         } else if query_short {
             self.status.clear();
         }
-        if empty {
-            self.preview = Preview::None;
-        }
+        self.refresh_grep_preview();
     }
 
     pub fn grep_clear(&mut self) {
