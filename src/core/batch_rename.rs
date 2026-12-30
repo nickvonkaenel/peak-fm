@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use regex::{NoExpand, RegexBuilder};
+use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::buffer::Buffer;
@@ -23,6 +24,7 @@ impl RenamePreview {
         find: &str,
         replace: &str,
         match_case: bool,
+        case_sensitive_dir: bool,
     ) -> Self {
         let mut preview = Self::default();
         let pattern = if find.is_empty() {
@@ -76,6 +78,16 @@ impl RenamePreview {
 
         // Only reserve the final names. A chain such as aa -> a, aaa -> aa
         // is safe when sync orders it by dependency.
+        // Compare canonically equivalent Unicode spellings even on volumes
+        // that permit both. Never normalize the actual filename.
+        let name_key = |name: &str| {
+            let normalized: String = name.nfc().collect();
+            if case_sensitive_dir {
+                normalized
+            } else {
+                normalized.to_uppercase()
+            }
+        };
         let mut targets = HashSet::new();
         for (_, name) in &preview.changes {
             if !targets.insert(name_key(name)) {
@@ -93,15 +105,6 @@ impl RenamePreview {
             }
         }
         preview
-    }
-}
-
-fn name_key(name: &str) -> String {
-    // Also catch new targets that only differ in case before either exists.
-    if cfg!(any(windows, target_os = "macos")) {
-        name.to_uppercase()
-    } else {
-        name.to_owned()
     }
 }
 

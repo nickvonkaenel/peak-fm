@@ -591,14 +591,38 @@ mod batch_rename {
         assert_eq!(app.global_operations.total_count(), 1);
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    fn rejects_new_targets_differing_only_in_case() {
-        let (_tmp, mut app) = app_with(&[("1Foo.txt", false), ("2foo.txt", false)]);
+    fn case_collisions_follow_the_directory() {
+        let (tmp, mut app) = app_with(&[("1Foo.txt", false), ("2foo.txt", false)]);
+        app.current.set_cursor(0);
+        type_text(&mut app, "vGr1");
+        assert_eq!(
+            draft(&app).preview.error.is_some(),
+            tmp.path().join("1foo.txt").exists()
+        );
+        assert!(app.pending_ops().is_empty());
+    }
+
+    #[test]
+    fn equivalent_unicode_destinations_conflict() {
+        let (_tmp, mut app) = app_with(&[("1é.txt", false), ("2e\u{301}.txt", false)]);
         app.current.set_cursor(0);
         type_text(&mut app, "vGr1\n");
         assert!(draft(&app).preview.error.is_some());
-        assert!(app.pending_ops().is_empty());
+        assert!(!app.is_dirty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_unsupported_names_without_rewriting_them() {
+        let (tmp, mut app) = app_with(&[("1file.txt", false), ("2bad\nname", false)]);
+        app.current.set_cursor(0);
+        type_text(&mut app, "vGr1");
+        assert_eq!(draft(&app).skipped, 1);
+        key(&mut app, KeyCode::Enter);
+        app.sync().unwrap();
+        assert!(tmp.path().join("file.txt").exists());
+        assert!(tmp.path().join("2bad\nname").exists());
     }
 
     #[test]

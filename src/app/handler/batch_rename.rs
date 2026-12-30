@@ -3,8 +3,42 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::app::App;
 use crate::core::batch_rename::{valid_filename, RenamePreview};
+use crate::core::buffer::Buffer;
 use crate::fs;
 use crate::input::{mode::RenameDraft, Mode};
+
+// A valid filename fits comfortably in this many UTF-8 bytes, even on
+// filesystems whose 255-character limit counts UTF-16 code units.
+const MAX_FIELD_BYTES: usize = 1024;
+
+/// Probe an existing directory entry without creating any temporary files.
+/// If sensitivity can't be established, reject ambiguous pairs conservatively.
+fn case_sensitive_dir(buffer: &Buffer) -> bool {
+    for line in &buffer.snapshot {
+        let Some(name) = line.filename().to_str() else {
+            continue;
+        };
+        let Some(i) = name.find(|c: char| c.is_ascii_alphabetic()) else {
+            continue;
+        };
+        let mut alternate = name.to_owned();
+        let letter = &mut alternate[i..i + 1];
+        if letter.as_bytes()[0].is_ascii_lowercase() {
+            letter.make_ascii_uppercase();
+        } else {
+            letter.make_ascii_lowercase();
+        }
+        // If both spellings are listed, they are distinct directory entries.
+        return buffer.snapshot.iter().any(|other| other.text == alternate)
+            || (buffer
+                .path
+                .join(alternate)
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                && buffer.path.join(name).symlink_metadata().is_ok());
+    }
+    false
+}
 
 pub(super) fn open(app: &mut App, anchor: usize) {
     if app.in_trash() {
@@ -22,20 +56,19 @@ pub(super) fn open(app: &mut App, anchor: usize) {
             continue;
         }
         if line.filename().to_str().is_none() || !valid_filename(&line.text) {
-            app.set_status(
-                "Batch rename requires UTF-8 filenames without paths or control characters",
-            );
-            return;
+            continue;
         }
         files.push(i);
     }
     if files.is_empty() {
-        app.set_status("Select existing files to rename");
+        app.set_status("Select existing files with valid UTF-8 names");
         return;
     }
 
     app.mode = Mode::BatchRename(Box::new(RenameDraft {
         anchor,
+        skipped: end - start + 1 - files.len(),
+        case_sensitive_dir: case_sensitive_dir(buffer),
         files,
         fields: Default::default(),
         focus: 0,
@@ -100,6 +133,11 @@ pub(super) fn handle(app: &mut App, key: KeyEvent) {
             if draft.focus < 2 && (!c.is_ascii_digit() || input.len() >= 4) {
                 return;
             }
+            // Keep the first excess character so an oversized paste never
+            // stages a silently truncated replacement.
+            if input.len() > MAX_FIELD_BYTES {
+                return;
+            }
             input.push(c);
         }
         _ => return,
@@ -108,6 +146,13 @@ pub(super) fn handle(app: &mut App, key: KeyEvent) {
     draft.scroll = 0;
     draft.horizontal = 0;
     draft.validation_error = None;
+    if find.len() > MAX_FIELD_BYTES || replace.len() > MAX_FIELD_BYTES {
+        draft.preview = RenamePreview {
+            changes: Vec::new(),
+            error: Some("Find or Replace is too long · Ctrl+u clears the field".into()),
+        };
+        return;
+    }
     draft.preview = RenamePreview::build(
         &app.current.buffer,
         &draft.files,
@@ -116,6 +161,7 @@ pub(super) fn handle(app: &mut App, key: KeyEvent) {
         find,
         replace,
         draft.match_case,
+        draft.case_sensitive_dir,
     );
 }
 

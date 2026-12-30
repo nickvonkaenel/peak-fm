@@ -1496,7 +1496,7 @@ pub(super) fn render_status(frame: &mut Frame, area: Rect, app: &App) {
 
     // Determine help hint based on mode
     let help_hint = if matches!(app.mode, Mode::Visual { .. }) {
-        "r: batch rename"
+        "r: batch rename  Ctrl+g: help"
     } else if app.find_state.is_some() || app.grep_state.is_some() {
         "Ctrl+g: settings"
     } else {

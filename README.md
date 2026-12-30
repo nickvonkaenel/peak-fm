@@ -232,7 +232,8 @@ not representable.
 ### Batch rename
 
 Press `v`, extend the selection with `j` or `k`, then press `r`. The preview
-includes changes to existing files only. It skips directories and new entries.
+includes changes to existing files only. It shows a count of skipped
+directories, new entries and unsupported names such as non-UTF-8 filenames.
 
 Use `Tab` / `Shift+Tab` to switch fields and `Ctrl+u` to clear a field.
 **Trim start** and **Trim end** remove character counts before **Find** and
@@ -244,7 +245,10 @@ the start of `01_Kick.take.wav` gives `Kick.take.wav`.
 Use `Page Up` / `Page Down` and `←` / `→` to inspect the changes. `Esc` returns
 to the selection. `Enter` checks for conflicts and stages the whole batch as
 one undoable edit. Empty names, invalid filenames and conflicting destinations
-block staging. On case-insensitive volumes this includes case-only renames.
+block staging. Peak checks the directory for case sensitivity and treats
+ambiguous names conservatively when it cannot determine the result. It also
+rejects equivalent Unicode spellings. On case-insensitive volumes, sync
+treats a case-only rename as an occupied destination.
 Press `u` to undo or `Ctrl+y` to review and sync all pending changes.
 
 ### Search

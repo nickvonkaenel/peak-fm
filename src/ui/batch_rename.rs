@@ -12,9 +12,14 @@ use crate::input::mode::RenameDraft;
 
 pub(super) fn render(frame: &mut Frame, buffer: &Buffer, draft: &mut RenameDraft) {
     let area = frame.area();
+    let skipped = if draft.skipped == 0 {
+        String::new()
+    } else {
+        format!(" · {} skipped", draft.skipped)
+    };
     let block = Block::bordered()
         .title(format!(
-            " Batch rename · {} files · extensions preserved ",
+            " Batch rename · {} files{skipped} · extensions preserved ",
             draft.files.len()
         ))
         .border_style(Color::Cyan);
@@ -73,12 +78,12 @@ pub(super) fn render(frame: &mut Frame, buffer: &Buffer, draft: &mut RenameDraft
     draft.page_size = preview.height as usize - 1;
     draft.scroll = draft.scroll.min(count.saturating_sub(draft.page_size));
     let end = (draft.scroll + draft.page_size).min(count);
-    let message = if let Some(error) = draft
+    let error = draft
         .preview
         .error
         .as_ref()
-        .or(draft.validation_error.as_ref())
-    {
+        .or(draft.validation_error.as_ref());
+    let message = if let Some(error) = error {
         format!(" {error}").red()
     } else if count == 0 {
         " No changes".to_owned().dark_gray()
@@ -116,7 +121,14 @@ pub(super) fn render(frame: &mut Frame, buffer: &Buffer, draft: &mut RenameDraft
                 .min(name.width().saturating_sub(names.width as usize) as u16);
             let line = Paragraph::new(name.as_str()).scroll((0, offset));
             let rect = Rect::new(names.x, names.y + row as u16, names.width, 1);
-            frame.render_widget(if col == 0 { line } else { line.green() }, rect);
+            let line = if error.is_some() {
+                line.dark_gray()
+            } else if col == 0 {
+                line
+            } else {
+                line.green()
+            };
+            frame.render_widget(line, rect);
         }
     }
     frame.render_widget(

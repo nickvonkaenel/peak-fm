@@ -51,6 +51,8 @@ pub enum Mode {
 pub struct RenameDraft {
     pub anchor: usize,
     pub files: Vec<usize>,
+    pub skipped: usize,
+    pub case_sensitive_dir: bool,
     pub fields: [String; 4],
     pub focus: usize,
     pub match_case: bool,
