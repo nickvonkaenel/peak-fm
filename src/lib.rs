@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crossterm::cursor::SetCursorStyle;
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -147,6 +147,8 @@ impl TerminalSession {
     }
 
     fn restore() {
+        // Release mouse reporting on errors and panics before restoring raw mode.
+        let _ = execute!(stdout(), DisableMouseCapture);
         let _ = disable_raw_mode();
         let _ = execute!(
             stdout(),
@@ -287,6 +289,7 @@ fn write_last_dir(path: &std::path::Path, contents: &str) {
 
 fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> io::Result<()> {
     let mut last_blinking_cursor = None;
+    let mut mouse_captured = false;
     loop {
         // Check if terminal needs to be reinitialized (after opening editor)
         if app.needs_reinit {
@@ -314,6 +317,17 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> 
 
         // Poll audio mode for scan/waveform updates
         app.poll_audio_mode();
+
+        // Leave native terminal selection and scrolling alone outside these panels.
+        let capture = matches!(app.mode, Mode::BatchRename(_) | Mode::Help(_));
+        if capture != mouse_captured {
+            if capture {
+                execute!(stdout(), EnableMouseCapture)?;
+            } else {
+                execute!(stdout(), DisableMouseCapture)?;
+            }
+            mouse_captured = capture;
+        }
 
         app.clear_expired_status();
         terminal.draw(|frame| ui::render(frame, app))?;
@@ -355,11 +369,13 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> 
             };
 
         if event::poll(poll_timeout)? {
-            if let Event::Key(key) = event::read()? {
+            match event::read()? {
                 // Only process key press events to avoid double input on Windows
-                if key.kind == KeyEventKind::Press {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
                     app::handler::handle_key(app, key)?;
                 }
+                Event::Mouse(mouse) => app::handler::handle_mouse(app, mouse.kind),
+                _ => {}
             }
         }
 

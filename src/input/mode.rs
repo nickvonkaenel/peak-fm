@@ -23,7 +23,7 @@ pub enum Mode {
     Search(SearchDirection),
     Find, // Full-screen fuzzy file search
     Grep, // Full-screen content search (ripgrep)
-    Help,
+    Help(HelpState),
     Settings, // Quick settings popup (Ctrl+g)
     ThemeSelect {
         selected: usize,
@@ -45,6 +45,14 @@ pub enum Mode {
     }, // Git status display
     Audio,                     // Audio browser mode (fsf integration)
     Command,                   // Shell command input line (`!`)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HelpState {
+    pub visual_anchor: Option<usize>,
+    pub scroll: usize,
+    pub page_size: usize,
+    pub max_scroll: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +114,7 @@ impl Mode {
             Mode::Search(_) => "SEARCH",
             Mode::Find => "SEARCH",
             Mode::Grep => "GREP",
-            Mode::Help => "HELP",
+            Mode::Help(_) => "HELP",
             Mode::Settings => "SETTINGS",
             Mode::ThemeSelect { .. } => "THEME",
             Mode::Sort { .. } => "SORT",

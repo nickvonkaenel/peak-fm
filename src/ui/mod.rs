@@ -59,7 +59,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         if matches!(app.mode, Mode::Settings) {
             render_settings(frame, area, app);
         }
-        if matches!(app.mode, Mode::Help) {
+        if matches!(app.mode, Mode::Help(_)) {
             render_help(frame, area, app);
         }
         return;
@@ -73,7 +73,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         if matches!(app.mode, Mode::Settings) {
             render_settings(frame, area, app);
         }
-        if matches!(app.mode, Mode::Help) {
+        if matches!(app.mode, Mode::Help(_)) {
             render_help(frame, area, app);
         }
         return;
@@ -84,7 +84,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         render_audio_mode(frame, area, app);
 
         // Popup overlays in Audio mode
-        if matches!(app.mode, Mode::Help) {
+        if matches!(app.mode, Mode::Help(_)) {
             render_help(frame, area, app);
         }
         return;
@@ -340,7 +340,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     render_status(frame, status_area, app);
 
     // Help popup
-    if matches!(app.mode, Mode::Help) {
+    if matches!(app.mode, Mode::Help(_)) {
         render_help(frame, area, app);
     }
 
@@ -1409,7 +1409,7 @@ pub(super) fn render_status(frame: &mut Frame, area: Rect, app: &App) {
         Mode::QuitConfirm { .. } => Style::default().fg(Color::Red),
         Mode::Search(_) => Style::default().fg(Color::Cyan),
         Mode::Find => Style::default().fg(Color::Magenta),
-        Mode::Help => Style::default().fg(Color::Cyan),
+        Mode::Help(_) => Style::default().fg(Color::Cyan),
         Mode::Settings => Style::default().fg(Color::Cyan),
         Mode::ThemeSelect { .. } => Style::default().fg(Color::Magenta),
         Mode::Grep => Style::default().fg(Color::Green),

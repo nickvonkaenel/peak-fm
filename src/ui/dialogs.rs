@@ -9,14 +9,17 @@ use ratatui::{
 };
 
 use crate::app::App;
-use crate::input::ConfirmAction;
+use crate::input::{ConfirmAction, Mode};
 
-pub(super) fn render_help(frame: &mut Frame, area: Rect, app: &App) {
+pub(super) fn render_help(frame: &mut Frame, area: Rect, app: &mut App) {
+    let Mode::Help(help) = &mut app.mode else {
+        return;
+    };
     let in_search_mode = app.find_state.is_some();
     let in_grep_mode = app.grep_state.is_some();
 
     // Different help content for search/grep modes vs normal mode
-    let (help_text, popup_height) = if in_search_mode || in_grep_mode {
+    let (help_text, title) = if in_search_mode || in_grep_mode {
         (
             vec![
                 Line::from(Span::styled(
@@ -55,11 +58,24 @@ pub(super) fn render_help(frame: &mut Frame, area: Rect, app: &App) {
                 Line::from("  C-g      Open settings"),
                 Line::from("  Esc      Exit search mode"),
             ],
-            25.min(area.height.saturating_sub(4)),
+            if in_grep_mode {
+                " Grep Help "
+            } else {
+                " Search Help "
+            },
         )
     } else {
         (
             vec![
+                Line::from(Span::styled(
+                    "Clipboard",
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
+                Line::from("  Shift+P  Copy path as text to clipboard"),
+                Line::from("           Visual mode copies one per line"),
+                Line::from("  Shift+C  Copy file to clipboard"),
+                Line::from("  Shift+R  Copy file and open REAPER"),
+                Line::from(""),
                 Line::from(Span::styled(
                     "Navigation",
                     Style::default().add_modifier(Modifier::BOLD),
@@ -121,19 +137,20 @@ pub(super) fn render_help(frame: &mut Frame, area: Rect, app: &App) {
                 Line::from("  C-o      Reveal in Finder"),
                 Line::from("  C-t      Set work dir / empty trash"),
                 Line::from("  x/X      Restore from trash / restore marked"),
-                Line::from("  C        Copy file to system clipboard"),
-                Line::from("  R        Copy to clipboard + open REAPER"),
-                Line::from("  P        Copy path as text to clipboard"),
                 Line::from("  C-g      Show this help"),
                 Line::from("  Esc      Stop audio / clear marks / quit"),
                 Line::from("  q        Quit"),
             ],
-            54.min(area.height.saturating_sub(4)),
+            " Help ",
         )
     };
 
     // Center the popup
-    let popup_width = 50.min(area.width.saturating_sub(4));
+    let popup_height = (help_text.len() as u16 + 2).min(area.height.saturating_sub(2));
+    let popup_width = 54.min(area.width.saturating_sub(2));
+    help.page_size = popup_height.saturating_sub(2) as usize;
+    help.max_scroll = help_text.len().saturating_sub(help.page_size);
+    help.scroll = help.scroll.min(help.max_scroll);
     let popup_x = (area.width.saturating_sub(popup_width)) / 2;
     let popup_y = (area.height.saturating_sub(popup_height)) / 2;
     let popup_area = Rect::new(popup_x, popup_y, popup_width, popup_height);
@@ -141,20 +158,16 @@ pub(super) fn render_help(frame: &mut Frame, area: Rect, app: &App) {
     // Clear the area behind the popup
     frame.render_widget(Clear, popup_area);
 
-    let title = if in_grep_mode {
-        " Grep Help "
-    } else if in_search_mode {
-        " Search Help "
-    } else {
-        " Help "
-    };
-
-    let block = Block::default()
+    let mut block = Block::default()
         .title(title)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan));
-
-    let paragraph = Paragraph::new(help_text).block(block);
+    if help.max_scroll > 0 {
+        block = block.title_bottom(" j/k or wheel to scroll · Esc to close ");
+    }
+    let paragraph = Paragraph::new(help_text)
+        .scroll((help.scroll as u16, 0))
+        .block(block);
     frame.render_widget(paragraph, popup_area);
 }
 

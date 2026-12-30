@@ -9,7 +9,7 @@ mod visual;
 
 use std::io;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 
 use super::App;
 use crate::fs;
@@ -102,7 +102,61 @@ pub(super) fn handle_menu_navigation(
     }
 }
 
+// Help and batch rename scroll independently of the file cursor.
+fn scroll_panel(mode: &mut Mode, rows: isize) {
+    let (offset, max) = match mode {
+        Mode::BatchRename(draft) => (
+            &mut draft.scroll,
+            draft.files.len().saturating_sub(draft.page_size),
+        ),
+        Mode::Help(help) => (&mut help.scroll, help.max_scroll),
+        _ => return,
+    };
+    *offset = update_scroll(*offset, rows, max);
+}
+
+pub(crate) fn handle_mouse(app: &mut App, kind: MouseEventKind) {
+    match kind {
+        MouseEventKind::ScrollDown => scroll_panel(&mut app.mode, 1),
+        MouseEventKind::ScrollUp => scroll_panel(&mut app.mode, -1),
+        MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
+            if let Mode::BatchRename(draft) = &mut app.mode {
+                let step = if kind == MouseEventKind::ScrollLeft {
+                    -2
+                } else {
+                    2
+                };
+                draft.horizontal = draft.horizontal.saturating_add_signed(step);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_panel_scroll(mode: &mut Mode, key: KeyEvent) -> bool {
+    let page = match mode {
+        Mode::BatchRename(draft) => draft.page_size,
+        Mode::Help(help) => help.page_size,
+        _ => return false,
+    } as isize;
+    let half_page = (page / 2).max(1);
+    let rows = match (key.code, key.modifiers) {
+        (KeyCode::Char('d'), KeyModifiers::CONTROL) => half_page,
+        (KeyCode::Char('u'), KeyModifiers::CONTROL) => -half_page,
+        (KeyCode::PageDown, _) | (KeyCode::Char('j'), KeyModifiers::CONTROL) => page,
+        (KeyCode::PageUp, _) | (KeyCode::Char('k'), KeyModifiers::CONTROL) => -page,
+        (KeyCode::Char('j') | KeyCode::Down, _) if matches!(mode, Mode::Help(_)) => 1,
+        (KeyCode::Char('k') | KeyCode::Up, _) if matches!(mode, Mode::Help(_)) => -1,
+        _ => return false,
+    };
+    scroll_panel(mode, rows);
+    true
+}
+
 pub fn handle_key(app: &mut App, key: KeyEvent) -> io::Result<()> {
+    if handle_panel_scroll(&mut app.mode, key) {
+        return Ok(());
+    }
     match app.mode {
         Mode::Normal => handle_normal(app, key),
         Mode::Insert => handle_insert(app, key),
@@ -120,7 +174,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> io::Result<()> {
         Mode::Search(_) => search::handle_search(app, key),
         Mode::Find => search::handle_find(app, key),
         Mode::Grep => search::handle_grep(app, key),
-        Mode::Help => handle_help(app, key),
+        Mode::Help(ref help) => handle_help(app, key, help.visual_anchor),
         Mode::Settings => menus::handle_settings(app, key),
         Mode::ThemeSelect { selected } => menus::handle_theme_select(app, key, selected),
         Mode::Sort {
@@ -306,9 +360,11 @@ fn handle_quit_confirm(app: &mut App, key: KeyEvent, scroll: usize) -> io::Resul
     Ok(())
 }
 
-fn handle_help(app: &mut App, key: KeyEvent) -> io::Result<()> {
+fn handle_help(app: &mut App, key: KeyEvent, visual_anchor: Option<usize>) -> io::Result<()> {
     // Determine what mode to return to when closing help
-    let return_mode = if app.find_state.is_some() {
+    let return_mode = if let Some(anchor) = visual_anchor {
+        Mode::Visual { anchor }
+    } else if app.find_state.is_some() {
         Mode::Find
     } else if app.grep_state.is_some() {
         Mode::Grep

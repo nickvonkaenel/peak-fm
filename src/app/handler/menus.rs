@@ -111,7 +111,7 @@ pub(super) fn handle_settings(app: &mut App, key: KeyEvent) -> io::Result<()> {
 
         // Open help
         KeyCode::Char('h') => {
-            app.mode = Mode::Help;
+            app.mode = Mode::Help(Default::default());
         }
 
         // Toggle word wrap

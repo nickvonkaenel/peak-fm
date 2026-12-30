@@ -232,18 +232,22 @@ not representable.
 ### Batch rename
 
 Press `v`, extend the selection with `j` or `k`, then press `r`. The preview
-includes changes to existing files only. It shows a count of skipped
+shows each eligible filename immediately. As you type, proposed names turn
+green in the **After** column and unchanged names stay dim. Peak counts skipped
 directories, new entries and unsupported names such as non-UTF-8 filenames.
 
-Use `Tab` / `Shift+Tab` to switch fields and `Ctrl+u` to clear a field.
+Use `Tab` / `Shift+Tab` to switch fields and `Ctrl+l` to clear a field.
 **Trim start** and **Trim end** remove character counts before **Find** and
 **Replace** run. Matching is literal and case-sensitive by default. Press
 `Ctrl+t` to toggle case sensitivity. Leave **Replace** blank to remove all
 matches. The final extension stays intact, so trimming three characters from
 the start of `01_Kick.take.wav` gives `Kick.take.wav`.
 
-Use `Page Up` / `Page Down` and `←` / `→` to inspect the changes. `Esc` returns
-to the selection. `Enter` checks for conflicts and stages the whole batch as
+Scroll the preview with the mouse wheel or trackpad. Use
+`Ctrl+d` / `Ctrl+u` for half a page down / up or
+`Ctrl+j` / `Ctrl+k` for a full page down / up. `Page Down` / `Page Up` also
+work. Use `←` / `→` for long names. `Esc` returns to the selection.
+`Enter` checks for conflicts and stages the whole batch as
 one undoable edit. Empty names, invalid filenames and conflicting destinations
 block staging. Peak checks the directory for case sensitivity and treats
 ambiguous names conservatively when it cannot determine the result. It also
@@ -272,10 +276,10 @@ Press `u` to undo or `Ctrl+y` to review and sync all pending changes.
 | `Ctrl+o` | Reveal the selected file with the platform file manager |
 | `C` | Copy the selected file to the system file clipboard |
 | `R` | Copy the selected file and focus REAPER |
-| `P` | Copy the selected file or folder path as text |
+| `Shift+P` | Copy the path to the clipboard as text, one per line in visual mode |
 | `!` | Run a shell command against the selection or marked files |
 | `w` / `#` | Toggle preview wrapping / line numbers |
-| `Ctrl+g` | Open context-sensitive help |
+| `Ctrl+g` | Open help and scroll with `j` / `k` or the mouse wheel |
 | `q` | Quit, confirming if staged operations remain |
 
 ### Leader menu

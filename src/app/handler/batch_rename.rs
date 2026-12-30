@@ -113,17 +113,8 @@ pub(super) fn handle(app: &mut App, key: KeyEvent) {
             draft.horizontal = draft.horizontal.saturating_add(8);
             return;
         }
-        (KeyCode::PageDown, _) => {
-            draft.scroll = (draft.scroll + draft.page_size)
-                .min(draft.preview.changes.len().saturating_sub(draft.page_size));
-            return;
-        }
-        (KeyCode::PageUp, _) => {
-            draft.scroll = draft.scroll.saturating_sub(draft.page_size);
-            return;
-        }
         (KeyCode::Char('t'), KeyModifiers::CONTROL) => draft.match_case = !draft.match_case,
-        (KeyCode::Char('u' | 'l'), KeyModifiers::CONTROL) => input.clear(),
+        (KeyCode::Char('l'), KeyModifiers::CONTROL) => input.clear(),
         (KeyCode::Backspace, _) | (KeyCode::Char('h'), KeyModifiers::CONTROL) => {
             if let Some((last, _)) = input.grapheme_indices(true).next_back() {
                 input.truncate(last);
@@ -143,13 +134,11 @@ pub(super) fn handle(app: &mut App, key: KeyEvent) {
         _ => return,
     }
     let [start, end, find, replace] = &draft.fields;
-    draft.scroll = 0;
-    draft.horizontal = 0;
     draft.validation_error = None;
     if find.len() > MAX_FIELD_BYTES || replace.len() > MAX_FIELD_BYTES {
         draft.preview = RenamePreview {
             changes: Vec::new(),
-            error: Some("Find or Replace is too long · Ctrl+u clears the field".into()),
+            error: Some("Find or Replace is too long · Ctrl+l clears the field".into()),
         };
         return;
     }

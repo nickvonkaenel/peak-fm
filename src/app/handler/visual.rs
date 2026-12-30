@@ -124,7 +124,10 @@ pub(super) fn handle_visual(app: &mut App, key: KeyEvent, anchor: usize) -> io::
 
         // Help menu
         KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.mode = Mode::Help;
+            app.mode = Mode::Help(crate::input::mode::HelpState {
+                visual_anchor: Some(anchor),
+                ..Default::default()
+            });
         }
 
         // Sync changes

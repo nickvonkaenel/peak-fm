@@ -307,7 +307,7 @@ pub(super) fn handle_normal(app: &mut App, key: KeyEvent) -> io::Result<()> {
 
         // Help (Ctrl+g)
         KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.mode = Mode::Help;
+            app.mode = Mode::Help(Default::default());
         }
 
         // Visual mode (line selection)

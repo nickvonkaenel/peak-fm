@@ -401,7 +401,7 @@ fn trash_round_trip_preserves_non_unicode_filename() {
 mod batch_rename {
     use super::*;
     use crate::input::mode::RenameDraft;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
     use ratatui::{backend::TestBackend, Terminal};
 
     fn key(app: &mut App, code: KeyCode) {
@@ -626,13 +626,112 @@ mod batch_rename {
     }
 
     #[test]
+    fn preview_scroll_shortcuts_preserve_input_and_stop_at_the_edges() {
+        let names: Vec<_> = (0..12).map(|i| format!("file{i}.txt")).collect();
+        let files: Vec<_> = names.iter().map(|s| (s.as_str(), false)).collect();
+        let (_tmp, mut app) = app_with(&files);
+        app.current.set_cursor(0);
+        type_text(&mut app, "vGr\t\tmissing");
+        let Mode::BatchRename(state) = &mut app.mode else {
+            panic!("expected draft")
+        };
+        state.page_size = 4;
+        for (c, offset) in [('d', 2), ('j', 6), ('j', 8), ('u', 6), ('k', 2), ('k', 0)] {
+            handler::handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
+            )
+            .unwrap();
+            assert_eq!(draft(&app).scroll, offset);
+            assert_eq!(draft(&app).fields[2], "missing");
+        }
+        handler::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+        )
+        .unwrap();
+        assert!(draft(&app).fields[2].is_empty());
+        assert!(app.pending_ops().is_empty());
+    }
+
+    #[test]
+    fn mouse_scroll_is_scoped_to_help_and_rename_and_preserves_the_selection() {
+        use MouseEventKind::{Moved, ScrollDown, ScrollLeft, ScrollRight, ScrollUp};
+
+        let (_tmp, mut app) =
+            app_with(&[("one.txt", false), ("two.txt", false), ("three.txt", false)]);
+        app.current.set_cursor(0);
+        type_text(&mut app, "vG");
+        let selection = app.mode.clone();
+        handler::handle_mouse(&mut app, ScrollUp);
+        assert_eq!(app.current.cursor, 2);
+        handler::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        )
+        .unwrap();
+        let Mode::Help(help) = &mut app.mode else {
+            panic!("expected help")
+        };
+        help.max_scroll = 8;
+        help.page_size = 4;
+        handler::handle_mouse(&mut app, ScrollDown);
+        key(&mut app, KeyCode::PageDown);
+        handler::handle_mouse(&mut app, ScrollUp);
+        assert!(matches!(&app.mode, Mode::Help(help) if help.scroll == 4));
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(app.mode, selection);
+
+        type_text(&mut app, "r1");
+        let initial = draft(&app).clone();
+        for (event, offset) in [
+            (ScrollUp, 0),
+            (ScrollDown, 1),
+            (Moved, 1),
+            (ScrollDown, 2),
+            (ScrollDown, 2),
+            (ScrollUp, 1),
+            (ScrollUp, 0),
+        ] {
+            handler::handle_mouse(&mut app, event);
+            assert_eq!(draft(&app).scroll, offset);
+        }
+        handler::handle_mouse(&mut app, ScrollRight);
+        assert!(draft(&app).horizontal > 0);
+        handler::handle_mouse(&mut app, ScrollLeft);
+        assert_eq!(draft(&app), &initial);
+        assert_eq!(app.current.cursor, 2);
+        assert!(app.pending_ops().is_empty());
+    }
+
+    #[test]
     fn preview_is_scrollable_and_handles_small_terminals() {
         let (_tmp, mut app) = app_with(&[
             ("1abc.txt", false),
             ("2long_filename_that_needs_horizontal_scrolling.txt", false),
         ]);
         app.current.set_cursor(0);
-        type_text(&mut app, "vGr1");
+        type_text(&mut app, "vGr");
+        let mut terminal = Terminal::new(TestBackend::new(120, 16)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let screen = format!("{:?}", terminal.backend().buffer());
+        assert!(screen.contains("0 of 2 files will change"));
+        assert_eq!(screen.matches("1abc.txt").count(), 2);
+        assert_eq!(screen.matches("2long_filename").count(), 2);
+
+        type_text(&mut app, "\t\tabc\tdef");
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let screen = format!("{:?}", terminal.backend().buffer());
+        assert!(screen.contains("1 of 2 files will change"));
+        assert!(screen.contains("1abc.txt") && screen.contains("1def.txt"));
+        assert_eq!(screen.matches("2long_filename").count(), 2);
+        assert!(app.pending_ops().is_empty());
+        key(&mut app, KeyCode::Esc);
+        type_text(&mut app, "r");
         for (w, h) in [(10, 4), (60, 11), (80, 24)] {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
             terminal
@@ -641,6 +740,15 @@ mod batch_rename {
             if h == 11 {
                 key(&mut app, KeyCode::PageDown);
                 assert_eq!(draft(&app).scroll, 1);
+                type_text(&mut app, "1");
+                terminal
+                    .draw(|frame| crate::ui::render(frame, &mut app))
+                    .unwrap();
+                assert_eq!(draft(&app).scroll, 1);
+                let screen = format!("{:?}", terminal.backend().buffer());
+                assert!(screen.contains("Row 2"));
+                let second = &app.current.buffer.lines[draft(&app).files[1]].text;
+                assert!(screen.contains(second.split('_').next().unwrap()));
             } else if h == 24 {
                 let screen = format!("{:?}", terminal.backend().buffer());
                 assert!(screen.contains("1abc.txt") && screen.contains(" abc.txt"));
