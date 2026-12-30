@@ -12,6 +12,7 @@ pub enum Mode {
         anchor: usize,
         edit_type: VisualEditType,
     }, // Multi-file insert
+    BatchRename(Box<RenameDraft>),
     Confirm(ConfirmAction),
     SyncConfirm {
         scroll: usize,
@@ -44,6 +45,20 @@ pub enum Mode {
     }, // Git status display
     Audio,                     // Audio browser mode (fsf integration)
     Command,                   // Shell command input line (`!`)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameDraft {
+    pub anchor: usize,
+    pub files: Vec<usize>,
+    pub fields: [String; 4],
+    pub focus: usize,
+    pub match_case: bool,
+    pub scroll: usize,
+    pub page_size: usize,
+    pub horizontal: u16,
+    pub preview: crate::core::batch_rename::RenamePreview,
+    pub validation_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +97,7 @@ impl Mode {
             Mode::Insert => "INSERT",
             Mode::Visual { .. } => "VISUAL",
             Mode::VisualInsert { .. } => "V-INSERT",
+            Mode::BatchRename(_) => "RENAME",
             Mode::Confirm(_) => "CONFIRM",
             Mode::SyncConfirm { .. } => "SYNC",
             Mode::QuitConfirm { .. } => "QUIT",

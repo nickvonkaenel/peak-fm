@@ -103,7 +103,7 @@ pub(super) fn render_help(frame: &mut Frame, area: Rect, app: &App) {
                 Line::from("  v        Enter visual mode"),
                 Line::from("  j/k/g/G  Navigate (extends selection)"),
                 Line::from("  Esc      Exit visual mode"),
-                Line::from("  Most commands work in visual mode!"),
+                Line::from("  r        Batch rename selected files"),
                 Line::from(""),
                 Line::from(Span::styled(
                     "Other",

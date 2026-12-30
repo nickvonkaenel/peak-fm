@@ -327,7 +327,11 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> 
             || app.audio_state.is_some()
             || matches!(
                 app.mode,
-                Mode::Insert | Mode::Search(_) | Mode::Command | Mode::GitCommit(_)
+                Mode::Insert
+                    | Mode::Search(_)
+                    | Mode::Command
+                    | Mode::GitCommit(_)
+                    | Mode::BatchRename(_)
             );
         if last_blinking_cursor != Some(blinking_cursor) {
             let cursor_style = if blinking_cursor {

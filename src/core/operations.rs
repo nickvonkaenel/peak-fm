@@ -116,11 +116,23 @@ impl GlobalOperationStore {
     /// Get all operations across all directories
     /// Resolves conflicts like delete+move becoming just a move
     pub fn all_operations(&self) -> Vec<FsOperation> {
-        let mut all_ops = Vec::new();
+        self.collect_operations(None)
+    }
 
-        // Collect all operations from all directories
-        for ops in self.operations_by_dir.values() {
-            all_ops.extend(ops.clone());
+    /// Preview sync with a proposed buffer, without updating staged source identities.
+    pub fn operations_with_buffer(&self, buffer: &Buffer) -> Vec<FsOperation> {
+        self.collect_operations(Some(buffer))
+    }
+
+    fn collect_operations(&self, proposed: Option<&Buffer>) -> Vec<FsOperation> {
+        let mut all_ops = Vec::new();
+        for (dir, ops) in &self.operations_by_dir {
+            if !proposed.is_some_and(|buffer| buffer.path == *dir) {
+                all_ops.extend(ops.iter().cloned());
+            }
+        }
+        if let Some(buffer) = proposed {
+            all_ops.extend(compute_diff(buffer));
         }
 
         // Resolve cross-directory move conflicts:

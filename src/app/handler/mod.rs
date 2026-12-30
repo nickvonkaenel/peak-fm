@@ -1,4 +1,5 @@
 mod audio;
+mod batch_rename;
 mod command;
 mod git;
 mod menus;
@@ -102,12 +103,16 @@ pub(super) fn handle_menu_navigation(
 }
 
 pub fn handle_key(app: &mut App, key: KeyEvent) -> io::Result<()> {
-    match app.mode.clone() {
+    match app.mode {
         Mode::Normal => handle_normal(app, key),
         Mode::Insert => handle_insert(app, key),
         Mode::Visual { anchor } => visual::handle_visual(app, key, anchor),
         Mode::VisualInsert { anchor, edit_type } => {
             visual::handle_visual_insert(app, key, anchor, edit_type)
+        }
+        Mode::BatchRename(_) => {
+            batch_rename::handle(app, key);
+            Ok(())
         }
         Mode::Confirm(action) => handle_confirm(app, key, action),
         Mode::SyncConfirm { scroll } => handle_sync_confirm(app, key, scroll),
@@ -126,8 +131,10 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> io::Result<()> {
         Mode::Leader => menus::handle_leader(app, key),
         Mode::PreviewOptions => menus::handle_preview_options(app, key),
         Mode::Git => git::handle_git(app, key),
-        Mode::GitStatus { lines, scroll } => git::handle_git_status(app, key, lines, scroll),
-        Mode::GitCommit(draft) => git::handle_git_commit(app, key, draft),
+        Mode::GitStatus { ref lines, scroll } => {
+            git::handle_git_status(app, key, lines.clone(), scroll)
+        }
+        Mode::GitCommit(ref draft) => git::handle_git_commit(app, key, draft.clone()),
         Mode::Audio => audio::handle_audio(app, key),
         Mode::Command => command::handle_command(app, key),
     }

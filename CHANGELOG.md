@@ -7,6 +7,8 @@ Notable changes to Peak File Manager. The format is based on
 
 ### Added
 
+- Visual-mode `r` previews batch renames with start and end trimming,
+  case-sensitive or case-insensitive literal replacement, and collision checks.
 - `editor`, `csv_viewer`, and `git_tui` settings: each takes a full command
   line (quotes supported for paths with spaces). The editor falls back to
   `$VISUAL`, then `$EDITOR`, then `nvim`; the CSV viewer to

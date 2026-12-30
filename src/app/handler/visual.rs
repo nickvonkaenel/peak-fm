@@ -85,6 +85,10 @@ pub(super) fn handle_visual(app: &mut App, key: KeyEvent, anchor: usize) -> io::
             app.delete_visual_selection(anchor);
         }
 
+        KeyCode::Char('r') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            super::batch_rename::open(app, anchor);
+        }
+
         // Insert modes for multi-file editing
         KeyCode::Char('i') | KeyCode::Char('I') => {
             app.enter_visual_insert(anchor, VisualEditType::Start);

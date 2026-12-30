@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod batch_rename;
 pub mod buffer;
 pub mod diff;
 pub mod entry;

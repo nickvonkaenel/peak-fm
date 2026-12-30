@@ -225,8 +225,27 @@ not representable.
 | `p` | Paste yanked or cut files |
 | `u` / `Ctrl+r` | Undo / redo buffer edits |
 | `v` | Enter visual selection mode |
+| `r` in visual mode | Preview a batch rename |
 | `;` | Toggle a mark on the selected file |
 | `Ctrl+y` | Review and apply all pending operations |
+
+### Batch rename
+
+Press `v`, extend the selection with `j` or `k`, then press `r`. The preview
+includes changes to existing files only. It skips directories and new entries.
+
+Use `Tab` / `Shift+Tab` to switch fields and `Ctrl+u` to clear a field.
+**Trim start** and **Trim end** remove character counts before **Find** and
+**Replace** run. Matching is literal and case-sensitive by default. Press
+`Ctrl+t` to toggle case sensitivity. Leave **Replace** blank to remove all
+matches. The final extension stays intact, so trimming three characters from
+the start of `01_Kick.take.wav` gives `Kick.take.wav`.
+
+Use `Page Up` / `Page Down` and `←` / `→` to inspect the changes. `Esc` returns
+to the selection. `Enter` checks for conflicts and stages the whole batch as
+one undoable edit. Empty names, invalid filenames and conflicting destinations
+block staging. On case-insensitive volumes this includes case-only renames.
+Press `u` to undo or `Ctrl+y` to review and sync all pending changes.
 
 ### Search
 

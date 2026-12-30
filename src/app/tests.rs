@@ -397,3 +397,240 @@ fn trash_round_trip_preserves_non_unicode_filename() {
     );
     assert_eq!(stdfs::read_to_string(other).unwrap(), "native");
 }
+
+mod batch_rename {
+    use super::*;
+    use crate::input::mode::RenameDraft;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn key(app: &mut App, code: KeyCode) {
+        handler::handle_key(app, KeyEvent::new(code, KeyModifiers::NONE)).unwrap();
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            key(
+                app,
+                match c {
+                    '\t' => KeyCode::Tab,
+                    '\n' => KeyCode::Enter,
+                    _ => KeyCode::Char(c),
+                },
+            );
+        }
+    }
+
+    fn draft(app: &App) -> &RenameDraft {
+        let Mode::BatchRename(draft) = &app.mode else {
+            panic!("expected draft")
+        };
+        draft
+    }
+
+    #[test]
+    fn trim_and_replace_stage_as_one_undoable_edit_then_sync() {
+        let (tmp, mut app) = app_with(&[
+            ("1.FOO.fooX.txt", false),
+            ("2.foo.fooY.foo", false),
+            ("folder", true),
+        ]);
+        app.current.set_cursor(0);
+        type_text(&mut app, "vGr1\t1\t.foo\t$1");
+        assert_eq!(draft(&app).files.len(), 2);
+        assert!(draft(&app)
+            .preview
+            .changes
+            .iter()
+            .any(|(_, s)| s == ".FOO$1.txt"));
+        handler::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+        )
+        .unwrap();
+        assert!(app.pending_ops().is_empty());
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.pending_ops().len(), 2);
+        assert!(tmp.path().join("1.FOO.fooX.txt").exists());
+        app.undo();
+        assert!(app.pending_ops().is_empty());
+        app.redo();
+        app.sync().unwrap();
+        for name in ["$1$1.txt", "$1$1.foo", "folder"] {
+            assert!(tmp.path().join(name).exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn safe_chain_moves_each_source_once() {
+        let (tmp, mut app) = app_with(&[("aaa", false), ("aa", false)]);
+        let path = tmp.path();
+        stdfs::write(path.join("aaa"), "long").unwrap();
+        app.current.set_cursor(1);
+        type_text(&mut app, "vgr1\n");
+        app.sync().unwrap();
+        assert_eq!(stdfs::read_to_string(path.join("aa")).unwrap(), "long");
+        assert_eq!(stdfs::read_to_string(path.join("a")).unwrap(), "contents");
+    }
+
+    #[test]
+    fn duplicate_targets_invalid_input_and_cancel_leave_selection_intact() {
+        let (_tmp, mut app) = app_with(&[("a-1.txt", false), ("a-2.txt", false)]);
+        app.current.set_cursor(0);
+        type_text(&mut app, "vGr\t2\n");
+        assert!(draft(&app)
+            .preview
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("Multiple"));
+        key(&mut app, KeyCode::Backspace);
+        type_text(&mut app, "99\n");
+        assert!(draft(&app)
+            .preview
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("Empty"));
+        key(&mut app, KeyCode::Backspace);
+        key(&mut app, KeyCode::Backspace);
+        type_text(&mut app, "\ta\t../bad\n");
+        assert!(draft(&app)
+            .preview
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("Invalid"));
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(app.mode, Mode::Visual { anchor: 0 });
+        assert_eq!(app.current.cursor, 1);
+        assert!(app.undo_history.is_empty());
+        assert!(!app.is_dirty());
+    }
+
+    #[test]
+    fn checks_unselected_staged_and_hidden_targets_without_modifying_buffer() {
+        let (tmp, mut app) = app_with(&[("ax.txt", false), ("x.txt", false), (".txt", false)]);
+        app.select_by_name("ax.txt");
+        type_text(&mut app, "vr1\n");
+        assert!(draft(&app).preview.error.is_some());
+        assert!(app.undo_history.is_empty());
+        key(&mut app, KeyCode::Esc);
+        let mut staged = BufferLine::new_empty();
+        staged.text = "a.txt".into();
+        app.current.buffer.lines.push(staged);
+        type_text(&mut app, "r\t1\n");
+        assert!(draft(&app).preview.error.is_some());
+        key(&mut app, KeyCode::Esc);
+        stdfs::write(tmp.path().join(".ax.txt"), "existing").unwrap();
+        type_text(&mut app, "r\t\ta\t.a\n");
+        assert!(draft(&app)
+            .validation_error
+            .as_ref()
+            .unwrap()
+            .contains("exists"));
+        assert_eq!(app.pending_ops().len(), 1);
+        assert!(app.undo_history.is_empty());
+        assert_eq!(
+            stdfs::read_to_string(tmp.path().join(".ax.txt")).unwrap(),
+            "existing"
+        );
+    }
+
+    #[test]
+    fn no_matches_keep_history_and_unicode_trim_preserves_dotfiles() {
+        let (_tmp, mut app) = app_with(&[("e\u{301}abc👩‍🔬.txt", false), (".config", false)]);
+        app.show_hidden = true;
+        app.refresh_current_dir().unwrap();
+        app.current.set_cursor(0);
+        type_text(&mut app, "vGr\t\ttxt\n");
+        assert!(draft(&app).preview.changes.is_empty());
+        assert!(app.undo_history.is_empty());
+        key(&mut app, KeyCode::Esc);
+        type_text(&mut app, "r1\t1\n");
+        let names: Vec<_> = app
+            .current
+            .buffer
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect();
+        assert!(names.contains(&"abc.txt"));
+        assert!(names.contains(&"confi"));
+    }
+
+    #[test]
+    fn sync_rechecks_late_collisions_before_applying_any_renames() {
+        let (tmp, mut app) = app_with(&[("1a.txt", false), ("2b.txt", false)]);
+        app.current.set_cursor(0);
+        type_text(&mut app, "vGr1\n");
+        assert_eq!(app.pending_ops().len(), 2);
+        stdfs::write(tmp.path().join("b.txt"), "late").unwrap();
+        assert!(app.sync().is_err());
+        assert!(tmp.path().join("1a.txt").exists());
+        assert!(tmp.path().join("2b.txt").exists());
+        assert_eq!(
+            stdfs::read_to_string(tmp.path().join("b.txt")).unwrap(),
+            "late"
+        );
+    }
+
+    #[test]
+    fn rejects_collision_with_a_pending_destination_from_another_directory() {
+        let (_tmp, mut app) = app_with(&[("nested", true)]);
+        let nested = cwd_path(&app, "nested");
+        stdfs::write(nested.join("ax.txt"), "source").unwrap();
+        let mut staged = BufferLine::new_empty();
+        staged.text = "nested/x.txt".into();
+        app.current.buffer.lines.push(staged);
+        app.navigate_to(nested).unwrap();
+        type_text(&mut app, "vr1\n");
+        assert!(draft(&app).validation_error.is_some());
+        assert!(app.pending_ops().is_empty());
+        assert_eq!(app.global_operations.total_count(), 1);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn rejects_new_targets_differing_only_in_case() {
+        let (_tmp, mut app) = app_with(&[("1Foo.txt", false), ("2foo.txt", false)]);
+        app.current.set_cursor(0);
+        type_text(&mut app, "vGr1\n");
+        assert!(draft(&app).preview.error.is_some());
+        assert!(app.pending_ops().is_empty());
+    }
+
+    #[test]
+    fn preview_is_scrollable_and_handles_small_terminals() {
+        let (_tmp, mut app) = app_with(&[
+            ("1abc.txt", false),
+            ("2long_filename_that_needs_horizontal_scrolling.txt", false),
+        ]);
+        app.current.set_cursor(0);
+        type_text(&mut app, "vGr1");
+        for (w, h) in [(10, 4), (60, 11), (80, 24)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            if h == 11 {
+                key(&mut app, KeyCode::PageDown);
+                assert_eq!(draft(&app).scroll, 1);
+            } else if h == 24 {
+                let screen = format!("{:?}", terminal.backend().buffer());
+                assert!(screen.contains("1abc.txt") && screen.contains(" abc.txt"));
+                assert!(screen.contains("2 of 2 files will change"));
+                assert_eq!(draft(&app).scroll, 0);
+                assert!(!screen.contains("scrolling.txt"));
+                for _ in 0..3 {
+                    key(&mut app, KeyCode::Right);
+                }
+                terminal
+                    .draw(|frame| crate::ui::render(frame, &mut app))
+                    .unwrap();
+                assert!(format!("{:?}", terminal.backend().buffer()).contains("scrolling.txt"));
+            }
+        }
+    }
+}

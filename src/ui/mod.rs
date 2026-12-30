@@ -1,4 +1,5 @@
 mod audio;
+mod batch_rename;
 mod dialogs;
 mod format;
 mod menus;
@@ -42,6 +43,13 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Block::default().style(Style::default().bg(Color::Reset)),
         area,
     );
+
+    if let Mode::BatchRename(draft) = &mut app.mode {
+        // The full-screen preview replaces any inline terminal image.
+        unsafe { PENDING_IMAGE = None };
+        batch_rename::render(frame, &app.current.buffer, draft);
+        return;
+    }
 
     // Handle Find mode with different layout (also when Settings/Help popup is open during Find)
     if app.find_state.is_some() {
@@ -1395,7 +1403,7 @@ pub(super) fn render_status(frame: &mut Frame, area: Rect, app: &App) {
         Mode::Normal => Style::default().fg(Color::Green),
         Mode::Insert => Style::default().fg(Color::Yellow),
         Mode::Visual { .. } => Style::default().fg(Color::Blue),
-        Mode::VisualInsert { .. } => Style::default().fg(Color::LightBlue),
+        Mode::VisualInsert { .. } | Mode::BatchRename(_) => Style::default().fg(Color::LightBlue),
         Mode::Confirm(_) => Style::default().fg(Color::Red),
         Mode::SyncConfirm { .. } => Style::default().fg(Color::Yellow),
         Mode::QuitConfirm { .. } => Style::default().fg(Color::Red),
@@ -1487,7 +1495,9 @@ pub(super) fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     };
 
     // Determine help hint based on mode
-    let help_hint = if app.find_state.is_some() || app.grep_state.is_some() {
+    let help_hint = if matches!(app.mode, Mode::Visual { .. }) {
+        "r: batch rename"
+    } else if app.find_state.is_some() || app.grep_state.is_some() {
         "Ctrl+g: settings"
     } else {
         "Ctrl+g: help"
