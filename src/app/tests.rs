@@ -284,6 +284,55 @@ fn text_file_detection_rejects_binary_content() {
     assert!(!App::is_text_file(&binary));
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_default_open_preserves_path_data() {
+    use std::os::windows::ffi::OsStringExt;
+
+    let cases = [
+        (
+            PathBuf::from(r"C:\tmp\report & 100% ^(draft^).pdf"),
+            PathBuf::from(r"C:\tmp\report & 100% ^(draft^).pdf"),
+        ),
+        (
+            PathBuf::from(r"\\?\C:\tmp\résumé & report.pdf"),
+            PathBuf::from(r"C:\tmp\résumé & report.pdf"),
+        ),
+        (
+            PathBuf::from(r"\\?\UNC\server\share\共享 & report.pdf"),
+            PathBuf::from(r"\\server\share\共享 & report.pdf"),
+        ),
+    ];
+
+    for (input, expected) in cases {
+        let encoded = windows_shell_path(&input).expect("encode shell path");
+        assert_eq!(encoded.last(), Some(&0));
+        let decoded = PathBuf::from(std::ffi::OsString::from_wide(
+            &encoded[..encoded.len() - 1],
+        ));
+        assert_eq!(decoded, expected);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_default_open_rejects_embedded_nul() {
+    use std::os::windows::ffi::OsStringExt;
+
+    let malformed = PathBuf::from(std::ffi::OsString::from_wide(&[
+        b'C' as u16,
+        b':' as u16,
+        b'\\' as u16,
+        b'a' as u16,
+        0,
+        b'b' as u16,
+    ]));
+    assert_eq!(
+        windows_shell_path(&malformed).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+}
+
 #[test]
 fn sync_rejects_duplicate_targets_before_moving_files() {
     let (_tmp, mut app) = app_with(&[("a", false), ("b", false)]);
